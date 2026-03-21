@@ -38,7 +38,7 @@ fn test_basic_new_and_read_vector() {
 #[test]
 fn test_basic_store_int() {
     let mut swap = SmrSwap::new(10);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     assert_eq!(*reader.load(), 10);
 
@@ -51,7 +51,7 @@ fn test_basic_store_int() {
 #[test]
 fn test_basic_store_string() {
     let mut swap = SmrSwap::new(String::from("hello"));
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     assert_eq!(*reader.load(), "hello");
 
@@ -64,7 +64,7 @@ fn test_basic_store_string() {
 #[test]
 fn test_multiple_stores() {
     let mut swap = SmrSwap::new(0);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     for i in 1..=10 {
         swap.store(i);
@@ -77,7 +77,7 @@ fn test_multiple_stores() {
 #[test]
 fn test_reader_clone_int() {
     let mut swap = SmrSwap::new(10);
-    let reader1 = swap.local();
+    let reader1 = swap.local_reader();
     let reader2 = reader1.clone();
 
     assert_eq!(*reader1.load(), 10);
@@ -94,7 +94,7 @@ fn test_reader_clone_int() {
 #[test]
 fn test_reader_clone_string() {
     let mut swap = SmrSwap::new(String::from("initial"));
-    let reader1 = swap.local();
+    let reader1 = swap.local_reader();
     let reader2 = reader1.clone();
     let reader3 = reader2.clone();
 
@@ -114,7 +114,7 @@ fn test_reader_clone_string() {
 #[test]
 fn test_multiple_readers_consistency() {
     let mut swap = SmrSwap::new(0);
-    let reader1 = swap.local();
+    let reader1 = swap.local_reader();
     let reader2 = reader1.clone();
     let reader3 = reader2.clone();
 
@@ -150,7 +150,7 @@ fn test_multiple_readers_consistency() {
 #[test]
 fn test_read_guard_holds_value() {
     let mut swap = SmrSwap::new(10);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     let guard1 = reader.load();
     assert_eq!(*guard1, 10);
@@ -176,7 +176,7 @@ fn test_read_guard_holds_value() {
 #[test]
 fn test_multiple_held_guards() {
     let mut swap = SmrSwap::new(0);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     // Get multiple guards
     // 获取多个守卫
@@ -223,7 +223,7 @@ fn test_send_compilation() {
 #[test]
 fn test_with_boxed_values() {
     let mut swap = SmrSwap::new(Box::new(42));
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     let guard = reader.load();
     assert_eq!(**guard, 42);
@@ -240,7 +240,7 @@ fn test_with_arc_values() {
     use std::sync::Arc;
 
     let mut swap = SmrSwap::new(Arc::new(42));
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     let guard1 = reader.load();
     assert_eq!(**guard1, 42);
@@ -255,7 +255,7 @@ fn test_with_arc_values() {
 #[test]
 fn test_map() {
     let mut swap = SmrSwap::new(10);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     // Map the value to a new type
     let doubled = reader.map(|val| *val * 2);
@@ -274,7 +274,7 @@ fn test_map() {
 #[test]
 fn test_filter() {
     let mut swap = SmrSwap::new(Some(42));
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     // Filter with Some
     let val = reader.filter(|val| val.is_some()).unwrap();
@@ -293,7 +293,7 @@ fn test_filter() {
 #[test]
 fn test_update_and_fetch() {
     let mut swap = SmrSwap::new(10);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     let guard = swap.update_and_fetch(|val| val + 5);
     assert_eq!(*guard, 15);
@@ -311,7 +311,7 @@ fn test_swap() {
     let old = swap.swap(20);
     assert_eq!(old, 10);
 
-    let reader = swap.local();
+    let reader = swap.local_reader();
     assert_eq!(*reader.load(), 20);
 }
 
@@ -325,7 +325,7 @@ fn test_swap_arc() {
     let old = swap.swap(Arc::new(20));
     assert_eq!(*old, 10);
 
-    let reader = swap.local();
+    let reader = swap.local_reader();
     assert_eq!(**reader.load(), 20);
 }
 
@@ -362,7 +362,7 @@ fn test_smrswap_load() {
 #[test]
 fn test_update_with_closure() {
     let mut swap = SmrSwap::new(10);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     swap.update(|val| val + 5);
     assert_eq!(*reader.load(), 15);
@@ -388,7 +388,7 @@ fn test_get() {
 #[test]
 fn test_version() {
     let mut swap = SmrSwap::new(0);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     let v0 = swap.version();
 
@@ -435,7 +435,7 @@ fn test_previous() {
 #[test]
 fn test_fetch_and_update() {
     let mut swap = SmrSwap::new(10);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     let old_guard = swap.fetch_and_update(|val| val + 5);
     assert_eq!(*old_guard, 10); // Returns old value
@@ -473,7 +473,7 @@ fn test_debug() {
     assert!(debug_str.contains("SmrSwap"));
     assert!(debug_str.contains("42"));
 
-    let reader = swap.local();
+    let reader = swap.local_reader();
     let debug_str = std::format!("{:?}", reader);
     assert!(debug_str.contains("LocalReader"));
 
@@ -488,7 +488,7 @@ fn test_debug() {
 #[test]
 fn test_read_guard_version() {
     let mut swap = SmrSwap::new(0);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     let guard1 = reader.load();
     let v1 = guard1.version();
@@ -509,7 +509,7 @@ fn test_read_guard_version() {
 #[test]
 fn test_is_pinned() {
     let swap = SmrSwap::new(0);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     assert!(!reader.is_pinned());
 

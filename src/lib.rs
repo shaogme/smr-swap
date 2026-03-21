@@ -14,13 +14,13 @@
 //! let mut swap = SmrSwap::new(0);
 //!
 //! // Get a thread-local reader
-//! let local = swap.local();
+//! let local = swap.local_reader();
 //!
 //! // Writer stores a new value
 //! swap.store(1);
 //!
 //! // Read in another thread
-//! let local2 = swap.local();
+//! let local2 = swap.local_reader();
 //! let handle = thread::spawn(move || {
 //!     let guard = local2.load();
 //!     assert_eq!(*guard, 1);
@@ -34,7 +34,9 @@ use core::ops::Deref;
 use swmr_cell::SwmrCell;
 
 // Re-export for backward compatibility
-pub use swmr_cell::{LocalReader as CellLocalReader, PinGuard, SwmrReader as CellSwmrReader};
+pub use swmr_cell::{
+    LocalReader as CellLocalReader, PinGuard, SwmrReaderFactory as CellSwmrReader,
+};
 
 /// Main entry point for the SMR swap library.
 ///
@@ -43,37 +45,37 @@ pub use swmr_cell::{LocalReader as CellLocalReader, PinGuard, SwmrReader as Cell
 /// SMR swap 库的主入口点。
 ///
 /// 单写多读的交换容器，带有基于版本的垃圾回收。
-pub struct SmrSwap<T: 'static> {
-    cell: SwmrCell<T>,
-    local: LocalReader<T>,
+pub struct SmrSwap<T: 'static, const RP: bool = false> {
+    cell: SwmrCell<T, RP>,
+    local: LocalReader<T, RP>,
 }
 
 /// A handle for creating `LocalReader`s that can be shared across threads.
 ///
 /// Unlike `LocalReader`, which is `!Sync` and bound to a single thread,
-/// `SmrReader` is `Sync` and `Clone`. It acts as a factory for `LocalReader`s.
+/// `ReaderFactory` is `Sync` and `Clone`. It acts as a factory for `LocalReader`s.
 ///
 /// 可以跨线程共享的用于创建 `LocalReader` 的句柄。
 ///
 /// 与 `!Sync` 且绑定到单个线程的 `LocalReader` 不同，
-/// `SmrReader` 是 `Sync` 和 `Clone` 的。它充当 `LocalReader` 的工厂。
-pub struct SmrReader<T: 'static> {
-    inner: CellSwmrReader<T>,
+/// `ReaderFactory` 是 `Sync` 和 `Clone` 的。它充当 `LocalReader` 的工厂。
+pub struct ReaderFactory<T: 'static, const RP: bool = false> {
+    inner: CellSwmrReader<T, RP>,
 }
 
-impl<T: 'static> SmrReader<T> {
+impl<T: 'static, const RP: bool> ReaderFactory<T, RP> {
     /// Create a new `LocalReader` for the current thread.
     ///
     /// 为当前线程创建一个新的 `LocalReader`。
     #[inline]
-    pub fn local(&self) -> LocalReader<T> {
+    pub fn local_reader(&self) -> LocalReader<T, RP> {
         LocalReader {
-            inner: self.inner.local(),
+            inner: self.inner.local_reader(),
         }
     }
 }
 
-impl<T: 'static> Clone for SmrReader<T> {
+impl<T: 'static, const RP: bool> Clone for ReaderFactory<T, RP> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
@@ -82,23 +84,25 @@ impl<T: 'static> Clone for SmrReader<T> {
     }
 }
 
-impl<T: 'static> fmt::Debug for SmrReader<T> {
+impl<T: 'static, const RP: bool> fmt::Debug for ReaderFactory<T, RP> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SmrReader").finish()
+        f.debug_struct("ReaderFactory")
+            .field("read_preferred", &RP)
+            .finish()
     }
 }
 
 /// Thread-local reader handle, not Sync.
 ///
-/// Each thread should create its own `LocalReader` via `SmrSwap::local()` and reuse it.
+/// Each thread should create its own `LocalReader` via `SmrSwap::local_reader()` and reuse it.
 /// `LocalReader` is `!Sync` and should not be shared between threads.
 ///
 /// 线程本地的读取句柄，不是 Sync。
 ///
-/// 每个线程应该通过 `SmrSwap::local()` 创建自己的 `LocalReader` 并重复使用。
+/// 每个线程应该通过 `SmrSwap::local_reader()` 创建自己的 `LocalReader` 并重复使用。
 /// `LocalReader` 是 `!Sync` 的，不应在线程之间共享。
-pub struct LocalReader<T: 'static> {
-    inner: CellLocalReader<T>,
+pub struct LocalReader<T: 'static, const RP: bool = false> {
+    inner: CellLocalReader<T, RP>,
 }
 
 /// RAII guard for reading values.
@@ -108,20 +112,20 @@ pub struct LocalReader<T: 'static> {
 /// 用于读取值的 RAII 守卫。
 ///
 /// 解引用以访问值。在守卫被 drop 之前，值是受保护的。
-pub struct ReadGuard<'a, T: 'static> {
-    inner: PinGuard<'a, T>,
+pub struct ReadGuard<'a, T: 'static, const RP: bool = false> {
+    inner: PinGuard<'a, T, RP>,
 }
 
-impl<'a, T> Deref for ReadGuard<'a, T> {
+impl<'a, T, const RP: bool> Deref for ReadGuard<'a, T, RP> {
     type Target = T;
 
     #[inline(always)]
     fn deref(&self) -> &T {
-        &*self.inner
+        &self.inner
     }
 }
 
-impl<'a, T> Clone for ReadGuard<'a, T> {
+impl<'a, T, const RP: bool> Clone for ReadGuard<'a, T, RP> {
     #[inline]
     fn clone(&self) -> Self {
         ReadGuard {
@@ -134,7 +138,7 @@ impl<'a, T> Clone for ReadGuard<'a, T> {
 // SmrSwap implementation
 // ============================================================================
 
-impl<T: 'static> SmrSwap<T> {
+impl<T: 'static> SmrSwap<T, false> {
     /// Create a new SMR container with the given initial value.
     ///
     /// 使用给定的初始值创建新的 SMR 容器。
@@ -144,11 +148,34 @@ impl<T: 'static> SmrSwap<T> {
             .auto_reclaim_threshold(Some(4))
             .build(initial);
         let local = LocalReader {
-            inner: cell.local(),
+            inner: cell.local_reader(),
         };
         Self { cell, local }
     }
+}
 
+impl<T: 'static> SmrSwap<T, true> {
+    /// Create a new SMR container with Read-Preferred optimization.
+    ///
+    /// This mode uses heavy memory barriers on the writer side to achieve
+    /// zero-lock, zero-wait reads.
+    ///
+    /// 使用读优先优化创建新的 SMR 容器。
+    /// 此模式在写者侧使用重内存屏障，以实现零锁、零等待读取。
+    #[inline]
+    pub fn new_read_preferred(initial: T) -> Self {
+        let cell = SwmrCell::builder()
+            .read_preferred()
+            .auto_reclaim_threshold(Some(4))
+            .build(initial);
+        let local = LocalReader {
+            inner: cell.local_reader(),
+        };
+        Self { cell, local }
+    }
+}
+
+impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
     /// Create a new thread-local reader for this container.
     ///
     /// Each thread should create its own `LocalReader` and reuse it.
@@ -159,25 +186,25 @@ impl<T: 'static> SmrSwap<T> {
     /// 每个线程应该创建自己的 `LocalReader` 并重复使用。
     /// `LocalReader` 是 `Send` 但不是 `Sync`。
     #[inline]
-    pub fn local(&self) -> LocalReader<T> {
+    pub fn local_reader(&self) -> LocalReader<T, RP> {
         LocalReader {
-            inner: self.cell.local(),
+            inner: self.cell.local_reader(),
         }
     }
 
-    /// Create a new `SmrReader` that can be shared across threads.
+    /// Create a new `ReaderFactory` that can be shared across threads.
     ///
-    /// `SmrReader` is `Sync` + `Clone` and acts as a factory for `LocalReader`s.
+    /// `ReaderFactory` is `Sync` + `Clone` and acts as a factory for `LocalReader`s.
     /// This is useful for distributing reader creation capability to other threads.
     ///
-    /// 创建一个新的 `SmrReader`，可以在线程之间共享。
+    /// 创建一个新的 `ReaderFactory`，可以在线程之间共享。
     ///
-    /// `SmrReader` 是 `Sync` + `Clone` 的，充当 `LocalReader` 的工厂。
+    /// `ReaderFactory` 是 `Sync` + `Clone` 的，充当 `LocalReader` 的工厂。
     /// 这对于将读者创建能力分发给其他线程很有用。
     #[inline]
-    pub fn reader(&self) -> SmrReader<T> {
-        SmrReader {
-            inner: self.cell.reader(),
+    pub fn reader_factory(&self) -> ReaderFactory<T, RP> {
+        ReaderFactory {
+            inner: self.cell.reader_factory(),
         }
     }
 
@@ -276,7 +303,7 @@ impl<T: 'static> SmrSwap<T> {
     /// 返回一个可以解引用来访问值的 `ReadGuard`。
     /// 在守卫被 drop 之前，值是受保护的。
     #[inline]
-    pub fn load(&self) -> ReadGuard<'_, T> {
+    pub fn load(&self) -> ReadGuard<'_, T, RP> {
         self.local.load()
     }
 
@@ -335,7 +362,7 @@ impl<T: 'static> SmrSwap<T> {
     /// 闭包接收当前值的引用，返回新值。
     /// 返回新值的守卫。
     #[inline]
-    pub fn update_and_fetch<F>(&mut self, f: F) -> ReadGuard<'_, T>
+    pub fn update_and_fetch<F>(&mut self, f: F) -> ReadGuard<'_, T, RP>
     where
         F: FnOnce(&T) -> T,
     {
@@ -354,7 +381,7 @@ impl<T: 'static> SmrSwap<T> {
     /// 闭包接收当前值并应返回新值。
     /// 返回旧值（更新前）的守卫。
     #[inline]
-    pub fn fetch_and_update<F>(&mut self, f: F) -> ReadGuard<'_, T>
+    pub fn fetch_and_update<F>(&mut self, f: F) -> ReadGuard<'_, T, RP>
     where
         F: FnOnce(&T) -> T,
     {
@@ -369,7 +396,7 @@ impl<T: 'static> SmrSwap<T> {
 // LocalReader implementation
 // ============================================================================
 
-impl<T: 'static> LocalReader<T> {
+impl<T: 'static, const RP: bool> LocalReader<T, RP> {
     /// Read the current value with RAII guard.
     ///
     /// Returns a `ReadGuard` that holds the pin and the reference.
@@ -380,7 +407,7 @@ impl<T: 'static> LocalReader<T> {
     /// 返回一个持有 pin 和引用的 `ReadGuard`。
     /// 当守卫被 drop 时，pin 会自动释放。
     #[inline]
-    pub fn load(&self) -> ReadGuard<'_, T> {
+    pub fn load(&self) -> ReadGuard<'_, T, RP> {
         ReadGuard {
             inner: self.inner.pin(),
         }
@@ -429,7 +456,7 @@ impl<T: 'static> LocalReader<T> {
     ///
     /// 对当前值应用闭包函数，如果闭包返回 true 则返回 Some。
     #[inline]
-    pub fn filter<F>(&self, f: F) -> Option<ReadGuard<'_, T>>
+    pub fn filter<F>(&self, f: F) -> Option<ReadGuard<'_, T, RP>>
     where
         F: FnOnce(&T) -> bool,
     {
@@ -451,7 +478,7 @@ impl<T: 'static> LocalReader<T> {
     /// use smr_swap::SmrSwap;
     ///
     /// let swap = SmrSwap::new(String::from("hello"));
-    /// let local = swap.local();
+    /// let local = swap.local_reader();
     ///
     /// // Instead of: (*local.load()).clone()
     /// // Or: local.load().cloned()
@@ -470,38 +497,34 @@ impl<T: 'static> LocalReader<T> {
         self.load().cloned()
     }
 
-    /// Create a new `SmrReader` from this `LocalReader`.
+    /// Create a new `ReaderFactory` from this `LocalReader`.
     ///
-    /// `SmrReader` is `Sync` + `Clone` and acts as a factory for `LocalReader`s.
-    /// This is equivalent to calling `swap.reader()`, but using the `LocalReader`'s reference to the shared state.
-    ///
-    /// 从此 `LocalReader` 创建一个新的 `SmrReader`。
-    /// `SmrReader` 是 `Sync` + `Clone` 的，充当 `LocalReader` 的工厂。
-    /// 这相当于调用 `swap.reader()`，但使用 `LocalReader` 对共享状态的引用。
+    /// `ReaderFactory` is `Sync` + `Clone` and acts as a factory for `LocalReader`s.
+    /// 此方法等同于调用 `swap.reader_factory()`，但使用 `LocalReader` 对共享状态的引用。
     #[inline]
-    pub fn share(&self) -> SmrReader<T> {
-        SmrReader {
-            inner: self.inner.share(),
+    pub fn reader_factory(&self) -> ReaderFactory<T, RP> {
+        ReaderFactory {
+            inner: self.inner.reader_factory(),
         }
     }
 
-    /// Convert this `LocalReader` into a `SmrReader`.
+    /// Convert this `LocalReader` into a `ReaderFactory`.
     ///
-    /// This consumes the `LocalReader` and returns a `SmrReader`
+    /// This consumes the `LocalReader` and returns a `ReaderFactory`
     /// that can be sent to another thread to create new `LocalReader`s.
     ///
-    /// 将此 `LocalReader` 转换为 `SmrReader`。
-    /// 这会消耗 `LocalReader` 并返回一个 `SmrReader`，
-    /// 该 `SmrReader` 可以发送到另一个线程以创建新 `LocalReader`。
+    /// 将此 `LocalReader` 转换为 `ReaderFactory`。
+    /// 这会消耗 `LocalReader` 并返回一个 `ReaderFactory`，
+    /// 该 `ReaderFactory` 可以发送到另一个线程以创建新 `LocalReader`。
     #[inline]
-    pub fn into_swmr(self) -> SmrReader<T> {
-        SmrReader {
+    pub fn into_swmr(self) -> ReaderFactory<T, RP> {
+        ReaderFactory {
             inner: self.inner.into_swmr(),
         }
     }
 }
 
-impl<T: 'static> Clone for LocalReader<T> {
+impl<T: 'static, const RP: bool> Clone for LocalReader<T, RP> {
     #[inline]
     fn clone(&self) -> Self {
         LocalReader {
@@ -510,12 +533,13 @@ impl<T: 'static> Clone for LocalReader<T> {
     }
 }
 
-impl<T: 'static> fmt::Debug for LocalReader<T> {
+impl<T: 'static, const RP: bool> fmt::Debug for LocalReader<T, RP> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalReader")
             .field("is_pinned", &self.is_pinned())
             .field("version", &self.version())
+            .field("read_preferred", &RP)
             .finish()
     }
 }
@@ -524,7 +548,7 @@ impl<T: 'static> fmt::Debug for LocalReader<T> {
 // ReadGuard additional implementations
 // ============================================================================
 
-impl<T: 'static> ReadGuard<'_, T> {
+impl<T: 'static, const RP: bool> ReadGuard<'_, T, RP> {
     /// Get the version that this guard is pinned to.
     ///
     /// 获取此守卫被 pin 到的版本。
@@ -574,19 +598,20 @@ impl<T: 'static> ReadGuard<'_, T> {
     }
 }
 
-impl<T: 'static> AsRef<T> for ReadGuard<'_, T> {
+impl<T: 'static, const RP: bool> AsRef<T> for ReadGuard<'_, T, RP> {
     #[inline]
     fn as_ref(&self) -> &T {
         self.deref()
     }
 }
 
-impl<T: fmt::Debug + 'static> fmt::Debug for ReadGuard<'_, T> {
+impl<T: fmt::Debug + 'static, const RP: bool> fmt::Debug for ReadGuard<'_, T, RP> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadGuard")
             .field("value", &self.deref())
             .field("version", &self.version())
+            .field("read_preferred", &RP)
             .finish()
     }
 }
@@ -596,7 +621,7 @@ impl<T: fmt::Debug + 'static> fmt::Debug for ReadGuard<'_, T> {
 // 标准 trait 实现
 // ============================================================================
 
-impl<T: Default + 'static> Default for SmrSwap<T> {
+impl<T: Default + 'static> Default for SmrSwap<T, false> {
     /// Create a new SmrSwap with the default value.
     ///
     /// 使用默认值创建一个新的 SmrSwap。
@@ -606,7 +631,7 @@ impl<T: Default + 'static> Default for SmrSwap<T> {
     }
 }
 
-impl<T: 'static> From<T> for SmrSwap<T> {
+impl<T: 'static> From<T> for SmrSwap<T, false> {
     /// Create a new SmrSwap from a value.
     ///
     /// 从一个值创建一个新的 SmrSwap。
@@ -616,13 +641,14 @@ impl<T: 'static> From<T> for SmrSwap<T> {
     }
 }
 
-impl<T: fmt::Debug + 'static> fmt::Debug for SmrSwap<T> {
+impl<T: fmt::Debug + 'static, const RP: bool> fmt::Debug for SmrSwap<T, RP> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SmrSwap")
             .field("value", self.get())
             .field("version", &self.version())
             .field("garbage_count", &self.garbage_count())
+            .field("read_preferred", &RP)
             .finish()
     }
 }

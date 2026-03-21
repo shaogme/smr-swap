@@ -26,7 +26,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-smr-swap = "0.9"
+smr-swap = "0.10"
 ```
 
 ### no_std Usage
@@ -35,7 +35,7 @@ Use with `default-features = false` and enable `spin` feature (if you need the d
 
 ```toml
 [dependencies]
-smr-swap = { version = "0.9", default-features = false, features = ["spin"] }
+smr-swap = { version = "0.10", default-features = false, features = ["spin"] }
 ```
 
 ### Basic Usage
@@ -49,13 +49,13 @@ fn main() {
     let mut swap = SmrSwap::new(0);
 
     // Get a thread-local reader
-    let local = swap.local();
+    let local = swap.local_reader();
 
     // Writer stores a new value
     swap.store(1);
 
     // Read in another thread
-    let local2 = swap.local();
+    let local2 = swap.local_reader();
     let handle = thread::spawn(move || {
         let guard = local2.load();
         assert_eq!(*guard, 1);
@@ -75,7 +75,7 @@ fn main() {
     let mut swap = SmrSwap::new(vec![1, 2, 3]);
     
     // Create independent LocalReader for each thread
-    let readers: Vec<_> = (0..4).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..4).map(|_| swap.local_reader()).collect();
     
     let handles: Vec<_> = readers
         .into_iter()
@@ -104,7 +104,7 @@ use smr_swap::SmrSwap;
 
 fn main() {
     let mut swap = SmrSwap::new(vec![1, 2, 3]);
-    let local = swap.local();
+    let local = swap.local_reader();
 
     // Use map to transform value
     let sum: i32 = local.map(|v| v.iter().sum());
@@ -125,9 +125,9 @@ fn main() {
 }
 ```
 
-### Shared Reader Creation with `SmrReader`
+### Shared Reader Creation with `ReaderFactory`
 
-If you need to distribute the ability to create readers to multiple threads (e.g., in a dynamic thread pool), use `SmrReader`. Unlike `LocalReader`, `SmrReader` is `Sync` and `Clone`.
+If you need to distribute the ability to create readers to multiple threads (e.g., in a dynamic thread pool), use `ReaderFactory`. Unlike `LocalReader`, `ReaderFactory` is `Sync` and `Clone`.
 
 ```rust
 use smr_swap::SmrSwap;
@@ -135,8 +135,8 @@ use std::thread;
 
 let mut swap = SmrSwap::new(0);
 
-// Create a shareable SmrReader factory
-let reader_factory = swap.reader();
+// Create a shareable ReaderFactory factory
+let reader_factory = swap.reader_factory();
 
 for i in 0..3 {
     // Clone the factory for each thread
@@ -144,11 +144,27 @@ for i in 0..3 {
     
     thread::spawn(move || {
         // Use factory to create a LocalReader on the thread
-        let local = factory.local();
+        let local = factory.local_reader();
         
         // ... use local reader ...
     });
 }
+```
+### Read-Preferred Mode
+
+For read-heavy workloads where read performance is critical, use `new_read_preferred()`:
+
+```rust
+use smr_swap::SmrSwap;
+
+// Create a container optimized for reads (sub-nanosecond latency)
+let mut swap = SmrSwap::new_read_preferred(42);
+
+let local = swap.local_reader();
+assert_eq!(*local.load(), 42);
+
+// Writer behavior is the same, but with higher synchronization overhead
+swap.store(100);
 ```
 
 ## Core Concepts
@@ -157,73 +173,74 @@ for i in 0..3 {
 
 | Type | Role | Key Methods |
 |------|------|-------------|
-| `SmrSwap<T>` | Main container, holds data and write capability | `new()`, `store()`, `get()`, `load()`, `local()`, `swap()` |
-| `LocalReader<T>` | Thread-local read handle | `load()`, `map()`, `filter()`, `is_pinned()`, `version()` |
-| `SmrReader<T>` | Cross-thread reader factory | `local()` |
-| `ReadGuard<'a, T>` | RAII guard, protects data during read | `Deref`, `AsRef`, `version()` |
+| `SmrSwap<T, RP>` | Main container, holds data and write capability | `new()`, `new_read_preferred()`, `store()`, `get()`, `load()`, `local_reader()`, `swap()` |
+| `LocalReader<T, RP>` | Thread-local read handle | `load()`, `map()`, `filter()`, `is_pinned()`, `version()` |
+| `ReaderFactory<T, RP>` | Cross-thread reader factory | `local_reader()` |
+| `ReadGuard<'a, T, RP>` | RAII guard, protects data during read | `Deref`, `AsRef`, `version()` |
 
 ```
-SmrSwap  ──local()──►  LocalReader  ──load()──►  ReadGuard
- (main)                (per-thread)              (RAII guard)
+SmrSwap  ──local_reader()──►  LocalReader<T, RP>  ──load()──►  ReadGuard
+ (main)                        (per-thread)                   (RAII guard)
 ```
 
 ### Why LocalReader?
 
-`LocalReader` is a thread-local read handle:
-- Each thread should create its own `LocalReader` and reuse it
-- `LocalReader` is `Send` but not `Sync`, should not be shared across threads
+`LocalReader<T, RP>` is a thread-local read handle:
+- Each thread should create its own `LocalReader<T, RP>` and reuse it
+- `LocalReader<T, RP>` is `Send` but not `Sync`, should not be shared across threads
 - Contains thread-local version tracking for safe memory reclamation
 
 ## API Overview
 
-### `SmrSwap<T>`
+### `SmrSwap<T, const RP: bool>`
 
-Main entry point, holds data and write capability.
+Main entry point, holds data and write capability. `RP` defaults to `false` (Write-Preferred).
 
 | Method | Description |
 |--------|-------------|
-| `new(initial: T)` | Create a new container |
-| `local() -> LocalReader<T>` | Create a thread-local read handle |
-| `reader() -> SmrReader<T>` | Create a shareable reader factory |
+| `new(initial: T) -> SmrSwap<T, false>` | Create a new Write-Preferred container |
+| `new_read_preferred(initial: T) -> SmrSwap<T, true>` | Create a new Read-Preferred container |
+| `local_reader() -> LocalReader<T, RP>` | Create a thread-local read handle |
+| `reader_factory() -> ReaderFactory<T, RP>` | Create a shareable reader factory |
 | `store(new_value: T)` | Store a new value, old value will be safely reclaimed |
 | `get() -> &T` | Get reference to current value (writer-only, no pin required) |
 | `update(f: FnOnce(&T) -> T)` | Update value using a closure |
-| `load() -> ReadGuard<T>` | Read current value using internal handle |
+| `load() -> ReadGuard<T, RP>` | Read current value using internal handle |
 | `load_cloned() -> T` | Load and clone the current value (requires `T: Clone`) |
 | `swap(new_value: T) -> T` | Swap value and return old value (requires `T: Clone`) |
-| `update_and_fetch(f) -> ReadGuard<T>` | Apply closure to update and return guard to new value |
-| `fetch_and_update(f) -> ReadGuard<T>` | Apply closure to update and return guard to old value |
+| `update_and_fetch(f) -> ReadGuard<T, RP>` | Apply closure to update and return guard to new value |
+| `fetch_and_update(f) -> ReadGuard<T, RP>` | Apply closure to update and return guard to old value |
 | `version() -> usize` | Get current global version |
 | `garbage_count() -> usize` | Get number of objects waiting for garbage collection |
 | `previous() -> Option<&T>` | Get reference to previously stored value |
 | `collect()` | Manually trigger garbage collection |
 
-### `LocalReader<T>`
+### `LocalReader<T, const RP: bool>`
 
 Thread-local read handle.
 
 | Method | Description |
 |--------|-------------|
-| `load() -> ReadGuard<T>` | Read current value, returns RAII guard |
+| `load() -> ReadGuard<T, RP>` | Read current value, returns RAII guard |
 | `load_cloned() -> T` | Load and clone the current value (requires `T: Clone`) |
 | `map<F, U>(f: F) -> U` | Apply function to value and return result |
-| `filter<F>(f: F) -> Option<ReadGuard<T>>` | Conditionally return a guard |
+| `filter<F>(f: F) -> Option<ReadGuard<T, RP>>` | Conditionally return a guard |
 | `is_pinned() -> bool` | Check if this reader is currently pinned |
 | `version() -> usize` | Get current global version |
 | `clone()` | Create a new `LocalReader` |
-| `share() -> SmrReader<T>` | Create a shareable reader factory |
-| `into_swmr() -> SmrReader<T>` | Convert to a shareable reader factory |
+| `share() -> ReaderFactory<T, RP>` | Create a shareable reader factory |
+| `into_swmr() -> ReaderFactory<T, RP>` | Convert to a shareable reader factory |
 
-### `SmrReader<T>`
+### `ReaderFactory<T, const RP: bool>`
 
 A sharable factory for `LocalReader`.
 
 | Method | Description |
 |--------|-------------|
-| `local() -> LocalReader<T>` | Create a `LocalReader` for the current thread |
+| `local_reader() -> LocalReader<T, RP>` | Create a `LocalReader` for the current thread |
 | `clone()` | Clone the factory (`Sync` + `Clone`) |
 
-### `ReadGuard<'a, T>`
+### `ReadGuard<'a, T, const RP: bool>`
 
 RAII guard, implements `Deref<Target = T>` and `AsRef<T>`, protects data from reclamation while guard is alive.
 
@@ -238,14 +255,14 @@ RAII guard, implements `Deref<Target = T>` and `AsRef<T>`, protects data from re
 
 | Type | Traits |
 |------|--------|
-| `SmrSwap<T>` | `Default` (requires `T: Default`), `From<T>`, `Debug` (requires `T: Debug`) |
-| `LocalReader<T>` | `Clone`, `Send`, `Debug` |
-| `SmrReader<T>` | `Clone`, `Sync`, `Send`, `Debug` |
-| `ReadGuard<'a, T>` | `Deref`, `AsRef`, `Clone`, `Debug` (requires `T: Debug`) |
+| `SmrSwap<T, RP>` | `Default` (requires `T: Default`), `From<T>`, `Debug` (requires `T: Debug`) |
+| `LocalReader<T, RP>` | `Clone`, `Send`, `Debug` |
+| `ReaderFactory<T, RP>` | `Clone`, `Sync`, `Send`, `Debug` |
+| `ReadGuard<'a, T, RP>` | `Deref`, `AsRef`, `Clone`, `Debug` (requires `T: Debug`) |
 
 ## Performance
 
-Since smr-swap v0.9.0, the default strategy is **Write-Preferred**. The previous **Read-Preferred** strategy is available via the `read-preferred` feature.
+Since smr-swap v0.10.0, both **Write-Preferred** and **Read-Preferred** strategies are supported via a type parameter. Use `SmrSwap::new()` for Write-Preferred and `SmrSwap::new_read_preferred()` for Read-Preferred.
 
 Benchmark results comparing SMR-Swap against `arc-swap` (Windows, Bench mode, Intel Core i9-13900KS).
 
@@ -319,7 +336,7 @@ Benchmark results comparing SMR-Swap against `arc-swap` (Windows, Bench mode, In
   - Single writer guaranteed by ownership system
   - Wrap in `Mutex<SmrSwap<T>>` for multiple writers if needed
 
-- **`LocalReader<T>`** is `Send` but not `Sync`
+- **`LocalReader<T, RP>`** is `Send` but not `Sync`
   - Contains thread-local version information
   - Each thread should have its own `LocalReader`
 

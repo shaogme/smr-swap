@@ -1,0 +1,3 @@
+*.rs text eol=lf
+*.md text eol=lf
+*.toml text eol=lf

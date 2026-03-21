@@ -1,14 +1,14 @@
 [package]
 name = "smr-swap"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
-authors = ["ShaoG <shaog.rs@gmail.com>"]
-description = "A minimal-locking, high-performance Single-Writer Multiple-Reader swap container using epoch-based memory reclamation"
+authors = ["Shao G. <shaogme@gmail.com>"]
+description = "A minimal-locking, high-performance Single-Writer Multiple-Reader swap container using version-based memory reclamation"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/ShaoG-R/smr-swap"
-homepage = "https://github.com/ShaoG-R/smr-swap"
+repository = "https://github.com/shaogme/smr-swap"
+homepage = "https://github.com/shaogme/smr-swap"
 documentation = "https://docs.rs/smr-swap"
-keywords = ["concurrent", "memory-reclamation", "epoch", "swap"]
+keywords = ["concurrent", "memory-reclamation", "version", "swap"]
 categories = ["concurrency", "data-structures"]
 
 [dev-dependencies]
@@ -21,11 +21,10 @@ default = ["std"]
 std = ["swmr-cell/std"]
 spin = ["swmr-cell/spin"]
 loom = ["dep:loom", "swmr-cell/loom"]
-read-preferred = ["swmr-cell/read-preferred"]
 
 [dependencies]
 loom = { version = "0.7", optional = true }
-swmr-cell = { version = "0.2.0", default-features = false }
+swmr-cell = { version = "0.3.1", default-features = false }
 
 [[bench]]
 name = "comparison"

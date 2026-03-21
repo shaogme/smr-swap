@@ -46,7 +46,7 @@ mod smr_ops {
 
     #[inline]
     pub fn create_readers(swap: &SmrSwap<Vec<u32>>, count: usize) -> Vec<LocalReader<Vec<u32>>> {
-        (0..count).map(|_| swap.local()).collect()
+        (0..count).map(|_| swap.local_reader()).collect()
     }
 
     #[inline]
@@ -148,7 +148,7 @@ fn bench_handle_ops(c: &mut Criterion) {
     // 1. Clone 性能
     group.bench_function("smr_swap_local_clone", |b| {
         let swap = smr_ops::new(DATA_SIZE);
-        let local = swap.local();
+        let local = swap.local_reader();
         b.iter(|| {
             let _ = black_box(local.clone());
         });
@@ -171,7 +171,7 @@ fn bench_handle_ops(c: &mut Criterion) {
     // 2. SmrSwap Local 特有操作
     group.bench_function("smr_swap_is_pinned", |b| {
         let swap = smr_ops::new(DATA_SIZE);
-        let local = swap.local();
+        let local = swap.local_reader();
         b.iter(|| {
             let _ = black_box(local.is_pinned());
         });
@@ -179,7 +179,7 @@ fn bench_handle_ops(c: &mut Criterion) {
 
     group.bench_function("smr_swap_version", |b| {
         let swap = smr_ops::new(DATA_SIZE);
-        let local = swap.local();
+        let local = swap.local_reader();
         b.iter(|| {
             let _ = black_box(local.version());
         });
@@ -254,7 +254,7 @@ fn bench_single_thread_read(c: &mut Criterion) {
 
     group.bench_function("smr_swap", |b| {
         let swap = smr_ops::new(DATA_SIZE);
-        let local = swap.local();
+        let local = swap.local_reader();
         b.iter(|| smr_ops::read(&local));
     });
 
@@ -472,7 +472,7 @@ fn bench_multi_writer_multi_reader(c: &mut Criterion) {
                 b.iter_custom(|iters| {
                     let swap = Arc::new(Mutex::new(smr_ops::new(DATA_SIZE)));
                     let readers: Vec<_> = (0..num_readers)
-                        .map(|_| swap.lock().unwrap().local())
+                        .map(|_| swap.lock().unwrap().local_reader())
                         .collect();
 
                     let start = Instant::now();
@@ -548,7 +548,7 @@ fn bench_read_latency_with_held_guard(c: &mut Criterion) {
         let mut swap = smr_ops::new(DATA_SIZE);
 
         b.iter_custom(|iters| {
-            let reader = swap.local();
+            let reader = swap.local_reader();
             let start = Instant::now();
             thread::scope(|s| {
                 s.spawn(move || {
@@ -658,7 +658,7 @@ fn bench_read_under_memory_pressure(c: &mut Criterion) {
         }
 
         b.iter_custom(|iters| {
-            let reader = swap.local();
+            let reader = swap.local_reader();
 
             let start = Instant::now();
             thread::scope(|s| {

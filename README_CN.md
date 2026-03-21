@@ -26,7 +26,7 @@
 
 ```toml
 [dependencies]
-smr-swap = "0.9"
+smr-swap = "0.10"
 ```
 
 ### no_std 用法
@@ -35,7 +35,7 @@ smr-swap = "0.9"
 
 ```toml
 [dependencies]
-smr-swap = { version = "0.9", default-features = false, features = ["spin"] }
+smr-swap = { version = "0.10", default-features = false, features = ["spin"] }
 ```
 
 ### 基本用法
@@ -49,13 +49,13 @@ fn main() {
     let mut swap = SmrSwap::new(0);
 
     // 为当前线程获取本地读取句柄
-    let local = swap.local();
+    let local = swap.local_reader();
 
     // 写入者存储新值
     swap.store(1);
 
     // 在另一个线程中读取
-    let local2 = swap.local();
+    let local2 = swap.local_reader();
     let handle = thread::spawn(move || {
         let guard = local2.load();
         assert_eq!(*guard, 1);
@@ -75,7 +75,7 @@ fn main() {
     let mut swap = SmrSwap::new(vec![1, 2, 3]);
     
     // 为每个线程创建独立的 LocalReader
-    let readers: Vec<_> = (0..4).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..4).map(|_| swap.local_reader()).collect();
     
     let handles: Vec<_> = readers
         .into_iter()
@@ -104,7 +104,7 @@ use smr_swap::SmrSwap;
 
 fn main() {
     let mut swap = SmrSwap::new(vec![1, 2, 3]);
-    let local = swap.local();
+    let local = swap.local_reader();
 
     // 使用 map 转换值
     let sum: i32 = local.map(|v| v.iter().sum());
@@ -125,9 +125,9 @@ fn main() {
 }
 ```
 
-### 使用 `SmrReader` 共享读取者创建能力
+### 使用 `ReaderFactory` 共享读取者创建能力
 
-如果需要将创建读取者的能力分发给多个线程（例如，在线程动态变化的线程池中），可以使用 `SmrReader`。与 `LocalReader` 不同，`SmrReader` 是 `Sync` 和 `Clone` 的。
+如果需要将创建读取者的能力分发给多个线程（例如，在线程动态变化的线程池中），可以使用 `ReaderFactory`。与 `LocalReader` 不同，`ReaderFactory` 是 `Sync` 和 `Clone` 的。
 
 ```rust
 use smr_swap::SmrSwap;
@@ -135,8 +135,8 @@ use std::thread;
 
 let mut swap = SmrSwap::new(0);
 
-// 创建一个可以共享的 SmrReader 工厂
-let reader_factory = swap.reader();
+// 创建一个可以共享的 ReaderFactory 工厂
+let reader_factory = swap.reader_factory();
 
 for i in 0..3 {
     // 为每个线程克隆工厂
@@ -144,11 +144,27 @@ for i in 0..3 {
     
     thread::spawn(move || {
         // 使用工厂在线程上创建 LocalReader
-        let local = factory.local();
+        let local = factory.local_reader();
         
         // ... 使用 local reader ...
     });
 }
+```
+### 读优先模式 (Read-Preferred Mode)
+
+对于读取极度频繁且对延迟极其敏感的场景，可以使用 `new_read_preferred()`：
+
+```rust
+use smr_swap::SmrSwap;
+
+// 创建一个针对读取优化的容器（亚纳秒级读取延迟）
+let mut swap = SmrSwap::new_read_preferred(42);
+
+let local = swap.local_reader();
+assert_eq!(*local.load(), 42);
+
+// 写入操作的用法完全一致，但同步开销会更高
+swap.store(100);
 ```
 
 ## 核心概念
@@ -157,75 +173,76 @@ for i in 0..3 {
 
 | 类型 | 角色 | 关键方法 |
 |------|------|--------|
-| `SmrSwap<T>` | 主容器，持有数据和写入能力 | `new()`, `store()`, `get()`, `load()`, `local()`, `swap()` |
-| `LocalReader<T>` | 线程本地读取句柄 | `load()`, `map()`, `filter()`, `is_pinned()`, `version()` |
-| `SmrReader<T>` | 线程间共享的读取者工厂 | `local()` |
-| `ReadGuard<'a, T>` | RAII 守卫，保护读取期间的数据 | `Deref`, `AsRef`, `version()` |
+| `SmrSwap<T, RP>` | 主容器，持有数据和写入能力 | `new()`, `new_read_preferred()`, `store()`, `get()`, `load()`, `local_reader()`, `swap()` |
+| `LocalReader<T, RP>` | 线程本地读取句柄 | `load()`, `map()`, `filter()`, `is_pinned()`, `version()` |
+| `ReaderFactory<T, RP>` | 线程间共享的读取者工厂 | `local_reader()` |
+| `ReadGuard<'a, T, RP>` | RAII 守卫，保护读取期间的数据 | `Deref`, `AsRef`, `version()` |
 
 ```
-SmrSwap  ──local()──►  LocalReader  ──load()──►  ReadGuard
- (主容器)              (线程本地)                (RAII 守卫)
+SmrSwap  ──local()──►  LocalReader<T, RP>  ──load()──►  ReadGuard
+ (主容器)              (线程本地)                      (RAII 守卫)
 ```
 
 ### 为什么需要 LocalReader？
 
-`LocalReader` 是线程本地的读取句柄：
-- 每个线程应该创建自己的 `LocalReader` 并重复使用
-- `LocalReader` 是 `Send` 但不是 `Sync`，不应在线程间共享
+`LocalReader<T, RP>` 是线程本地的读取句柄：
+- 每个线程应该创建自己的 `LocalReader<T, RP>` 并重复使用
+- `LocalReader<T, RP>` 是 `Send` 但不是 `Sync`，不应在线程间共享
 - 包含线程本地的版本追踪信息，用于安全的内存回收
 
 ## API 概览
 
-### `SmrSwap<T>`
+### `SmrSwap<T, const RP: bool>`
 
-主入口点，持有数据和写入能力。
+主入口点，持有数据和写入能力。`RP` 默认为 `false` (写优先)。
 
 | 方法 | 描述 |
 |------|------|
-| `new(initial: T)` | 创建新容器 |
-| `local() -> LocalReader<T>` | 创建线程本地的读取句柄 |
-| `reader() -> SmrReader<T>` | 创建可共享的读取者工厂 |
+| `new(initial: T) -> SmrSwap<T, false>` | 创建新的写优先 (Write-Preferred) 容器 |
+| `new_read_preferred(initial: T) -> SmrSwap<T, true>` | 创建新的读优先 (Read-Preferred) 容器 |
+| `local_reader() -> LocalReader<T, RP>` | 创建线程本地的读取句柄 |
+| `reader_factory() -> ReaderFactory<T, RP>` | 创建可共享的读取者工厂 |
 | `store(new_value: T)` | 存储新值，旧值会被安全回收 |
 | `get() -> &T` | 获取当前值的引用（仅写者，无需 pin） |
 | `update(f: FnOnce(&T) -> T)` | 使用闭包更新值 |
-| `load() -> ReadGuard<T>` | 使用内部句柄读取当前值 |
+| `load() -> ReadGuard<T, RP>` | 使用内部句柄读取当前值 |
 | `load_cloned() -> T` | 加载并克隆当前值（需要 `T: Clone`） |
 | `swap(new_value: T) -> T` | 交换值并返回旧值（需要 `T: Clone`） |
-| `update_and_fetch(f) -> ReadGuard<T>` | 应用闭包更新值并返回新值的守卫 |
-| `fetch_and_update(f) -> ReadGuard<T>` | 应用闭包更新值并返回旧值的守卫 |
+| `update_and_fetch(f) -> ReadGuard<T, RP>` | 应用闭包更新值并返回新值的守卫 |
+| `fetch_and_update(f) -> ReadGuard<T, RP>` | 应用闭包更新值并返回旧值的守卫 |
 | `version() -> usize` | 获取当前全局版本 |
 | `garbage_count() -> usize` | 获取等待回收的垃圾数量 |
 | `previous() -> Option<&T>` | 获取上一个存储值的引用 |
 | `collect()` | 手动触发垃圾回收 |
 
-### `LocalReader<T>`
+### `LocalReader<T, const RP: bool>`
 
 线程本地的读取句柄。
 
 | 方法 | 描述 |
 |------|------|
-| `load() -> ReadGuard<T>` | 读取当前值，返回 RAII 守卫 |
+| `load() -> ReadGuard<T, RP>` | 读取当前值，返回 RAII 守卫 |
 | `load_cloned() -> T` | 加载并克隆当前值（需要 `T: Clone`） |
 | `map<F, U>(f: F) -> U` | 对值应用函数并返回结果 |
-| `filter<F>(f: F) -> Option<ReadGuard<T>>` | 条件性返回守卫 |
+| `filter<F>(f: F) -> Option<ReadGuard<T, RP>>` | 条件性返回守卫 |
 | `is_pinned() -> bool` | 检查此读者是否当前被 pin |
 | `version() -> usize` | 获取当前全局版本 |
 | `clone()` | 创建新的 `LocalReader` |
-| `share() -> SmrReader<T>` | 创建可共享的读取者工厂 |
-| `into_swmr() -> SmrReader<T>` | 转换为可共享的读取者工厂 |
+| `share() -> ReaderFactory<T, RP>` | 创建可共享的读取者工厂 |
+| `into_swmr() -> ReaderFactory<T, RP>` | 转换为可共享的读取者工厂 |
 
-### `SmrReader<T>`
+### `ReaderFactory<T, const RP: bool>`
 
 可以跨线程共享的 `LocalReader` 工厂。
 
 | 方法 | 描述 |
 |------|------|
-| `local() -> LocalReader<T>` | 为当前线程创建 `LocalReader` |
+| `local_reader() -> LocalReader<T, RP>` | 为当前线程创建 `LocalReader` |
 | `clone()` | 克隆工厂（`Sync` + `Clone`） |
 
-### `ReadGuard<'a, T>`
+### `ReadGuard<'a, T, const RP: bool>`
 
-RAII 守卫，实现 `Deref<Target = T>` 和 `AsRef<T>`，在守卫存活期间保护数据不被回收。
+RAII 守卫，实现 `Deref<Target = T>` and `AsRef<T>`，在守卫存活期间保护数据不被回收。
 
 | 方法 | 描述 |
 |------|------|
@@ -238,14 +255,14 @@ RAII 守卫，实现 `Deref<Target = T>` 和 `AsRef<T>`，在守卫存活期间�
 
 | 类型 | Trait |
 |------|-------|
-| `SmrSwap<T>` | `Default` (要求 `T: Default`), `From<T>`, `Debug` (要求 `T: Debug`) |
-| `LocalReader<T>` | `Clone`, `Send`, `Debug` |
-| `SmrReader<T>` | `Clone`, `Sync`, `Send`, `Debug` |
-| `ReadGuard<'a, T>` | `Deref`, `AsRef`, `Clone`, `Debug` (要求 `T: Debug`) |
+| `SmrSwap<T, RP>` | `Default` (要求 `T: Default`), `From<T>`, `Debug` (要求 `T: Debug`) |
+| `LocalReader<T, RP>` | `Clone`, `Send`, `Debug` |
+| `ReaderFactory<T, RP>` | `Clone`, `Sync`, `Send`, `Debug` |
+| `ReadGuard<'a, T, RP>` | `Deref`, `AsRef`, `Clone`, `Debug` (要求 `T: Debug`) |
 
 ## 性能对比
 
-自 smr-swap v0.9.0 起，默认策略调整为**写优先（Write-Preferred）**。原先的**读优先（Read-Preferred）**策略现在通过 `read-preferred` feature 开启。
+自 smr-swap v0.10.0 起，通过类型参数同时支持**写优先 (Write-Preferred)** 和 **读优先 (Read-Preferred)** 策略。使用 `SmrSwap::new()` 创建写优先实例，使用 `SmrSwap::new_read_preferred()` 创建读优先实例。
 
 与 `arc-swap` 的基准测试对比结果（测试环境：Windows，Bench 模式，Intel Core i9-13900KS）。
 
@@ -319,7 +336,7 @@ RAII 守卫，实现 `Deref<Target = T>` 和 `AsRef<T>`，在守卫存活期间�
   - 通过所有权系统保证单个写入者
   - 如需多写入者，可包装在 `Mutex<SmrSwap<T>>` 中
 
-- **`LocalReader<T>`** 是 `Send` 但不是 `Sync`
+- **`LocalReader<T, RP>`** 是 `Send` 但不是 `Sync`
   - 包含线程本地的版本信息
   - 每个线程应有自己的 `LocalReader`
 

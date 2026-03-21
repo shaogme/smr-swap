@@ -19,7 +19,7 @@ fn test_concurrent_stress() {
     let num_readers = 4;
 
     // Create readers before moving swap to writer thread
-    let readers: Vec<_> = (0..num_readers).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..num_readers).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         s.spawn(|| {
@@ -39,7 +39,7 @@ fn test_concurrent_stress() {
         }
     });
 
-    let reader = swap.local();
+    let reader = swap.local_reader();
     let guard = reader.load();
     assert_eq!(**guard, num_updates);
 }
@@ -53,7 +53,7 @@ fn test_concurrent_multiple_readers() {
     let num_updates = 100;
 
     // Create readers before moving swap to writer thread
-    let readers: Vec<_> = (0..num_readers).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..num_readers).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         s.spawn(|| {
@@ -79,8 +79,8 @@ fn test_concurrent_multiple_readers() {
 #[test]
 fn test_drop_behavior() {
     let swap = SmrSwap::new(10);
-    let reader1 = swap.local();
-    let reader2 = swap.local();
+    let reader1 = swap.local_reader();
+    let reader2 = swap.local_reader();
 
     let barrier = Arc::new(Barrier::new(3));
 
@@ -119,7 +119,7 @@ fn test_concurrent_readers_with_held_guards() {
     let num_updates = 50;
 
     // Create readers before moving swap to writer thread
-    let readers: Vec<_> = (0..num_readers).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..num_readers).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         s.spawn(|| {
@@ -152,7 +152,7 @@ fn test_reader_holds_guard_during_updates() {
     let num_updates = 50;
     let barrier = Arc::new(Barrier::new(2));
 
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     thread::scope(|s| {
         let b_writer = barrier.clone();
@@ -192,7 +192,7 @@ fn test_many_concurrent_readers_frequent_updates() {
     let num_updates = 200;
 
     // Create readers before moving swap to writer thread
-    let readers: Vec<_> = (0..num_readers).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..num_readers).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         s.spawn(|| {
@@ -212,7 +212,7 @@ fn test_many_concurrent_readers_frequent_updates() {
         }
     });
 
-    let reader = swap.local();
+    let reader = swap.local_reader();
     let guard = reader.load();
     assert_eq!(*guard, num_updates);
 }
@@ -224,7 +224,7 @@ fn test_rapid_reader_cloning() {
     let mut swap = SmrSwap::new(0);
 
     // Create readers before moving swap to writer thread
-    let readers: Vec<_> = (0..10).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..10).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         s.spawn(|| {
@@ -253,7 +253,7 @@ fn test_reader_consistency_concurrent_updates() {
     let num_updates = 100;
 
     // Create readers before moving swap to writer thread
-    let readers: Vec<_> = (0..4).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..4).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         s.spawn(|| {
@@ -285,7 +285,7 @@ fn test_synchronization_with_barrier() {
     let barrier = Arc::new(Barrier::new(5));
 
     // Create readers before moving swap to writer thread
-    let readers: Vec<_> = (0..4).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..4).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         let b = barrier.clone();
@@ -316,7 +316,7 @@ fn test_concurrent_string_values() {
     let mut swap = SmrSwap::new(String::from("initial"));
     let num_updates = 100;
 
-    let readers: Vec<_> = (0..4).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..4).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         s.spawn(|| {
@@ -346,7 +346,7 @@ fn test_concurrent_string_values() {
 #[test]
 fn test_guard_validity_across_updates() {
     let mut swap = SmrSwap::new(0);
-    let reader = swap.local();
+    let reader = swap.local_reader();
 
     // Get a guard before any updates
     let guard_v0 = reader.load();
@@ -375,7 +375,7 @@ fn test_concurrent_guard_holding() {
     let mut swap = SmrSwap::new(0);
     let barrier = Arc::new(Barrier::new(5));
 
-    let readers: Vec<_> = (0..4).map(|_| swap.local()).collect();
+    let readers: Vec<_> = (0..4).map(|_| swap.local_reader()).collect();
 
     thread::scope(|s| {
         let b = barrier.clone();
