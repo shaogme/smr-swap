@@ -12,9 +12,9 @@ keywords = ["concurrent", "memory-reclamation", "version", "swap"]
 categories = ["concurrency", "data-structures"]
 
 [dev-dependencies]
-arc-swap = "1.7"
-criterion = { version = "0.7.0", features = ["html_reports"] }
-tokio = { version = "1.48", features = ["full"] }
+arc-swap = "1.8"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+tokio = { version = "1.50", features = ["full"] }
 
 [features]
 default = ["std"]
