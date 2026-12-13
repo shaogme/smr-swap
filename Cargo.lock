@@ -648,7 +648,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smr-swap"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "criterion",
@@ -678,11 +678,10 @@ dependencies = [
 
 [[package]]
 name = "swmr-barrier"
-version = "0.1.4"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e1e9daf765af178a33ff5c13f9bc0c9f53e1520aed44fa0c8ae5dc3c355aeee"
+checksum = "2ff9eb7aebb0d62a24446753691911f33ccdbef025063cb842de776c48f7fd74"
 dependencies = [
- "cfg-if",
  "libc",
  "loom",
  "windows-sys",
@@ -690,9 +689,9 @@ dependencies = [
 
 [[package]]
 name = "swmr-cell"
-version = "0.3.2"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94b9c4db36c9d55c357705b2abf326d549eb85c6f10cc9b3a18de015603df823"
+checksum = "493c4074cdbe268e2b53a3bb2c464ce891864c314e2a64043a0797663ae51864"
 dependencies = [
  "loom",
  "spin",

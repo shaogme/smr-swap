@@ -1,8 +1,8 @@
 //! Loom-based concurrency tests for smr-swap
 //!
-//! Run with: `cargo test --features loom --test loom_tests`
+//! Run with: `RUSTFLAGS='--cfg swmr_loom' cargo test --features loom --test loom_tests`
 
-#![cfg(feature = "loom")]
+#![cfg(all(swmr_loom, feature = "loom"))]
 
 use loom::model::Builder;
 use loom::sync::Arc;
@@ -298,5 +298,71 @@ fn loom_into_swmr() {
 
         swap.store(1);
         t.join().unwrap();
+    });
+}
+
+#[test]
+fn loom_matching_backend_and_try_paths() {
+    use smr_swap::{Accelerated, Backend, BarrierError, Portable};
+    fn run<B: Backend>(mut swap: SmrSwap<u32, B>) {
+        assert_eq!(swap.try_swap(1).unwrap(), 0);
+        assert_eq!(*swap.try_fetch_and_update(|n| n + 1).unwrap(), 1);
+        assert_eq!(*swap.try_update_and_fetch(|n| n + 1).unwrap(), 3);
+        swap.try_update(|n| n + 1).unwrap();
+        swap.try_store(5).unwrap();
+        swap.try_collect().unwrap();
+        assert_eq!(swap.garbage_count(), 2);
+        assert_eq!(*swap.load(), 5);
+    }
+    loom::model(|| {
+        assert!(matches!(
+            Accelerated::try_init(),
+            Err(BarrierError::Unsupported)
+        ));
+        run(SmrSwap::with_backend(0, Portable));
+    });
+}
+
+#[test]
+fn loom_writer_exits_with_factory_and_old_guard() {
+    loom::model(|| {
+        let mut swap = SmrSwap::new(0);
+        let factory = swap.reader_factory();
+        let reader = factory.local_reader();
+        let first = reader.load();
+        let writer = thread::spawn(move || {
+            swap.try_store(1).unwrap();
+            swap.try_store(2).unwrap();
+            swap.try_store(3).unwrap();
+            swap.try_collect().unwrap();
+        });
+        thread::yield_now();
+        assert_eq!(*first, 0);
+        writer.join().unwrap();
+        assert_eq!(*first, 0);
+        assert_eq!(*factory.local_reader().load(), 3);
+    });
+}
+
+#[test]
+fn loom_pin_and_try_collect() {
+    // Exercise actual reclaim eligibility, not just a swap of pointers.
+    loom::model(|| {
+        let mut swap = SmrSwap::new(Arc::new(0));
+        let reader = swap.local_reader();
+        let run = thread::spawn(move || {
+            let guard = reader.load();
+            let observed = **guard;
+            assert!(observed <= 3);
+            thread::yield_now();
+            assert_eq!(**guard, observed);
+        });
+        for n in 1..=3 {
+            swap.try_store(Arc::new(n)).unwrap();
+        }
+        swap.try_collect().unwrap();
+        run.join().unwrap();
+        swap.try_collect().unwrap();
+        assert_eq!(swap.garbage_count(), 2);
     });
 }

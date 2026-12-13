@@ -1,42 +1,76 @@
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(not(swmr_loom), doc = include_str!("../README.md"))]
+#![cfg_attr(
+    swmr_loom,
+    doc = "Loom models for smr-swap. Use only inside a Loom model."
+)]
 
-//! A minimal locking, version-based concurrent swap library.
-//!
-//! This library provides a mechanism to swap values atomically while allowing concurrent readers
-//! to access the old value until they are done. It uses `swmr-cell` for version-based garbage collection.
-//!
-//! # Example
-//!
-//! ```rust
-//! use smr_swap::SmrSwap;
-//! use std::thread;
-//!
-//! let mut swap = SmrSwap::new(0);
-//!
-//! // Get a thread-local reader
-//! let local = swap.local_reader();
-//!
-//! // Writer stores a new value
-//! swap.store(1);
-//!
-//! // Read in another thread
-//! let local2 = swap.local_reader();
-//! let handle = thread::spawn(move || {
-//!     let guard = local2.load();
-//!     assert_eq!(*guard, 1);
-//! });
-//!
-//! handle.join().unwrap();
-//! ```
+#[cfg(all(swmr_loom, not(feature = "loom")))]
+compile_error!("--cfg swmr_loom requires --features loom");
 
-use core::fmt;
-use core::ops::Deref;
+use core::{any::type_name, error::Error, fmt, ops::Deref};
 use swmr_cell::SwmrCell;
 
-// Re-export for backward compatibility
 pub use swmr_cell::{
-    LocalReader as CellLocalReader, PinGuard, SwmrReaderFactory as CellSwmrReader,
+    Accelerated, Backend, BarrierError, LocalReader as CellLocalReader, PinGuard, Portable,
+    SwmrReaderFactory as CellSwmrReader,
 };
+
+/// A write committed, but automatic reclamation failed. **Do not replay the write.**
+///
+/// Use [`Self::into_parts`] to recover the normal return value (possibly a
+/// guard borrowing the writer). Drop that guard before retrying collection.
+/// Formatting the error does not format the application value.
+///
+/// 写入已提交，但自动回收失败。取出业务结果并释放守卫后，只重试回收。
+pub struct CommittedError<R> {
+    error: BarrierError,
+    output: R,
+}
+
+impl<R> CommittedError<R> {
+    /// The barrier failure after publication.
+    pub fn error(&self) -> &BarrierError {
+        &self.error
+    }
+
+    /// Recover the barrier error and the result of the committed write.
+    pub fn into_parts(self) -> (BarrierError, R) {
+        (self.error, self.output)
+    }
+}
+
+impl<R> fmt::Debug for CommittedError<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommittedError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R> fmt::Display for CommittedError<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "write committed; automatic reclamation failed: {}",
+            self.error
+        )
+    }
+}
+
+impl<R> Error for CommittedError<R> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+#[inline]
+fn committed<R>(status: Result<(), BarrierError>, output: R) -> Result<R, CommittedError<R>> {
+    match status {
+        Ok(()) => Ok(output),
+        Err(error) => Err(CommittedError { error, output }),
+    }
+}
 
 /// Main entry point for the SMR swap library.
 ///
@@ -45,37 +79,56 @@ pub use swmr_cell::{
 /// SMR swap 库的主入口点。
 ///
 /// 单写多读的交换容器，带有基于版本的垃圾回收。
-pub struct SmrSwap<T: 'static, const RP: bool = false> {
-    cell: SwmrCell<T, RP>,
-    local: LocalReader<T, RP>,
+///
+/// The second parameter is a [`Backend`] type, not a boolean.
+/// ```compile_fail,E0747
+/// use smr_swap::SmrSwap;
+/// type Legacy = SmrSwap<u32, true>;
+/// ```
+///
+/// Only [`Portable`] has an infallible write API.
+/// ```compile_fail,E0599
+/// use smr_swap::{Accelerated, SmrSwap};
+/// fn wrong(swap: &mut SmrSwap<u32, Accelerated>) { swap.store(1); }
+/// ```
+///
+/// The writer itself cannot be shared.
+/// ```compile_fail,E0277
+/// fn shared<T: Sync>() {}
+/// shared::<smr_swap::SmrSwap<u32>>();
+/// ```
+pub struct SmrSwap<T: 'static, B: Backend = Portable> {
+    cell: SwmrCell<T, B>,
+    local: LocalReader<T, B>,
 }
 
-/// A handle for creating `LocalReader`s that can be shared across threads.
+/// A cloneable factory for registering new [`LocalReader`]s.
+/// Send and Sync when `T: Send + Sync`; otherwise usable locally.
 ///
-/// Unlike `LocalReader`, which is `!Sync` and bound to a single thread,
-/// `ReaderFactory` is `Sync` and `Clone`. It acts as a factory for `LocalReader`s.
+/// 工厂可克隆。仅当 `T: Send + Sync` 时才可跨线程共享。
 ///
-/// 可以跨线程共享的用于创建 `LocalReader` 的句柄。
-///
-/// 与 `!Sync` 且绑定到单个线程的 `LocalReader` 不同，
-/// `ReaderFactory` 是 `Sync` 和 `Clone` 的。它充当 `LocalReader` 的工厂。
-pub struct ReaderFactory<T: 'static, const RP: bool = false> {
-    inner: CellSwmrReader<T, RP>,
+/// ```compile_fail,E0277
+/// use core::cell::Cell;
+/// fn movable<T: Send>() {}
+/// movable::<smr_swap::ReaderFactory<Cell<u32>>>();
+/// ```
+pub struct ReaderFactory<T: 'static, B: Backend = Portable> {
+    inner: CellSwmrReader<T, B>,
 }
 
-impl<T: 'static, const RP: bool> ReaderFactory<T, RP> {
+impl<T: 'static, B: Backend> ReaderFactory<T, B> {
     /// Create a new `LocalReader` for the current thread.
     ///
     /// 为当前线程创建一个新的 `LocalReader`。
     #[inline]
-    pub fn local_reader(&self) -> LocalReader<T, RP> {
+    pub fn local_reader(&self) -> LocalReader<T, B> {
         LocalReader {
             inner: self.inner.local_reader(),
         }
     }
 }
 
-impl<T: 'static, const RP: bool> Clone for ReaderFactory<T, RP> {
+impl<T: 'static, B: Backend> Clone for ReaderFactory<T, B> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
@@ -84,10 +137,10 @@ impl<T: 'static, const RP: bool> Clone for ReaderFactory<T, RP> {
     }
 }
 
-impl<T: 'static, const RP: bool> fmt::Debug for ReaderFactory<T, RP> {
+impl<T: 'static, B: Backend> fmt::Debug for ReaderFactory<T, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReaderFactory")
-            .field("read_preferred", &RP)
+            .field("backend", &type_name::<B>())
             .finish()
     }
 }
@@ -101,8 +154,21 @@ impl<T: 'static, const RP: bool> fmt::Debug for ReaderFactory<T, RP> {
 ///
 /// 每个线程应该通过 `SmrSwap::local_reader()` 创建自己的 `LocalReader` 并重复使用。
 /// `LocalReader` 是 `!Sync` 的，不应在线程之间共享。
-pub struct LocalReader<T: 'static, const RP: bool = false> {
-    inner: CellLocalReader<T, RP>,
+///
+/// ```compile_fail,E0277
+/// fn shared<T: Sync>() {}
+/// shared::<smr_swap::LocalReader<u32>>();
+/// ```
+///
+/// A local reader retains its backend.
+/// ```compile_fail,E0308
+/// use smr_swap::{Accelerated, LocalReader, ReaderFactory};
+/// fn wrong(f: ReaderFactory<u32, Accelerated>) -> LocalReader<u32> {
+///     f.local_reader()
+/// }
+/// ```
+pub struct LocalReader<T: 'static, B: Backend = Portable> {
+    inner: CellLocalReader<T, B>,
 }
 
 /// RAII guard for reading values.
@@ -112,11 +178,21 @@ pub struct LocalReader<T: 'static, const RP: bool = false> {
 /// 用于读取值的 RAII 守卫。
 ///
 /// 解引用以访问值。在守卫被 drop 之前，值是受保护的。
-pub struct ReadGuard<'a, T: 'static, const RP: bool = false> {
-    inner: PinGuard<'a, T, RP>,
+///
+/// A guard cannot move to or be shared with another thread.
+/// ```compile_fail,E0277
+/// fn movable<T: Send>() {}
+/// movable::<smr_swap::ReadGuard<'static, u32>>();
+/// ```
+/// ```compile_fail,E0277
+/// fn shared<T: Sync>() {}
+/// shared::<smr_swap::ReadGuard<'static, u32>>();
+/// ```
+pub struct ReadGuard<'a, T: 'static, B: Backend = Portable> {
+    inner: PinGuard<'a, T, B>,
 }
 
-impl<'a, T, const RP: bool> Deref for ReadGuard<'a, T, RP> {
+impl<'a, T, B: Backend> Deref for ReadGuard<'a, T, B> {
     type Target = T;
 
     #[inline(always)]
@@ -125,7 +201,7 @@ impl<'a, T, const RP: bool> Deref for ReadGuard<'a, T, RP> {
     }
 }
 
-impl<'a, T, const RP: bool> Clone for ReadGuard<'a, T, RP> {
+impl<'a, T, B: Backend> Clone for ReadGuard<'a, T, B> {
     #[inline]
     fn clone(&self) -> Self {
         ReadGuard {
@@ -138,34 +214,73 @@ impl<'a, T, const RP: bool> Clone for ReadGuard<'a, T, RP> {
 // SmrSwap implementation
 // ============================================================================
 
-impl<T: 'static> SmrSwap<T, false> {
-    /// Create a new SMR container with the given initial value.
-    ///
-    /// 使用给定的初始值创建新的 SMR 容器。
+impl<T: 'static> SmrSwap<T, Portable> {
+    /// Create a portable container without probing the OS.
     #[inline]
     pub fn new(initial: T) -> Self {
-        let cell = SwmrCell::builder()
-            .auto_reclaim_threshold(Some(4))
-            .build(initial);
-        let local = LocalReader {
-            inner: cell.local_reader(),
-        };
-        Self { cell, local }
+        Self::with_backend(initial, Portable)
     }
-}
 
-impl<T: 'static> SmrSwap<T, true> {
-    /// Create a new SMR container with Read-Preferred optimization.
-    ///
-    /// This mode uses heavy memory barriers on the writer side to achieve
-    /// zero-lock, zero-wait reads.
-    ///
-    /// 使用读优先优化创建新的 SMR 容器。
-    /// 此模式在写者侧使用重内存屏障，以实现零锁、零等待读取。
+    /// Publish a new value and retire the old one.
     #[inline]
-    pub fn new_read_preferred(initial: T) -> Self {
+    pub fn store(&mut self, new_value: T) {
+        self.cell.store(new_value);
+    }
+
+    /// Run `f` once and publish its result.
+    #[inline]
+    pub fn update<F: FnOnce(&T) -> T>(&mut self, f: F) {
+        self.cell.update(f);
+    }
+
+    /// Reclaim eligible retired values without publishing a new one.
+    #[inline]
+    pub fn collect(&mut self) {
+        self.cell.collect();
+    }
+
+    /// Clone the old value, publish the new one and return the clone.
+    #[inline]
+    pub fn swap(&mut self, new_value: T) -> T
+    where
+        T: Clone,
+    {
+        self.try_swap(new_value)
+            .expect("the portable barrier is infallible")
+    }
+
+    /// Publish `f(current)`, then pin and return the new value.
+    #[inline]
+    pub fn update_and_fetch<F: FnOnce(&T) -> T>(&mut self, f: F) -> ReadGuard<'_, T> {
+        self.try_update_and_fetch(f)
+            .expect("the portable barrier is infallible")
+    }
+
+    /// Pin the old value, publish `f(current)` and return the original guard.
+    #[inline]
+    pub fn fetch_and_update<F: FnOnce(&T) -> T>(&mut self, f: F) -> ReadGuard<'_, T> {
+        self.try_fetch_and_update(f)
+            .expect("the portable barrier is infallible")
+    }
+}
+
+impl<T: 'static> SmrSwap<T, Accelerated> {
+    /// Validate OS support before admitting readers. Failure consumes `initial`.
+    /// For fallback without losing `initial`, probe [`Accelerated::try_init`]
+    /// first and pass the result to [`Self::with_backend`].
+    #[inline]
+    pub fn try_new_accelerated(initial: T) -> Result<Self, BarrierError> {
+        Ok(Self::with_backend(initial, Accelerated::try_init()?))
+    }
+}
+
+impl<T: 'static, B: Backend> SmrSwap<T, B> {
+    /// Construct a writer and register its internal reader on the same cell.
+    /// Try automatic collection when the retired count exceeds four.
+    #[inline]
+    pub fn with_backend(initial: T, backend: B) -> Self {
         let cell = SwmrCell::builder()
-            .read_preferred()
+            .with_backend(backend)
             .auto_reclaim_threshold(Some(4))
             .build(initial);
         let local = LocalReader {
@@ -173,20 +288,18 @@ impl<T: 'static> SmrSwap<T, true> {
         };
         Self { cell, local }
     }
-}
 
-impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
     /// Create a new thread-local reader for this container.
     ///
     /// Each thread should create its own `LocalReader` and reuse it.
-    /// The `LocalReader` is `Send` but not `Sync`.
+    /// The `LocalReader` is `Send` for `T: Send + Sync`, but never `Sync`.
     ///
     /// 为此容器创建一个新的线程本地读取者。
     ///
     /// 每个线程应该创建自己的 `LocalReader` 并重复使用。
-    /// `LocalReader` 是 `Send` 但不是 `Sync`。
+    /// 当 `T: Send + Sync` 时它可跨线程移动，但不能共享。
     #[inline]
-    pub fn local_reader(&self) -> LocalReader<T, RP> {
+    pub fn local_reader(&self) -> LocalReader<T, B> {
         LocalReader {
             inner: self.cell.local_reader(),
         }
@@ -194,30 +307,26 @@ impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
 
     /// Create a new `ReaderFactory` that can be shared across threads.
     ///
-    /// `ReaderFactory` is `Sync` + `Clone` and acts as a factory for `LocalReader`s.
+    /// `ReaderFactory` is cloneable and shareable for `T: Send + Sync`.
     /// This is useful for distributing reader creation capability to other threads.
     ///
     /// 创建一个新的 `ReaderFactory`，可以在线程之间共享。
     ///
-    /// `ReaderFactory` 是 `Sync` + `Clone` 的，充当 `LocalReader` 的工厂。
+    /// `ReaderFactory` 可克隆，当 `T: Send + Sync` 时可共享。
     /// 这对于将读者创建能力分发给其他线程很有用。
     #[inline]
-    pub fn reader_factory(&self) -> ReaderFactory<T, RP> {
+    pub fn reader_factory(&self) -> ReaderFactory<T, B> {
         ReaderFactory {
             inner: self.cell.reader_factory(),
         }
     }
 
-    /// Store a new value, making it visible to readers.
-    ///
-    /// The old value is retired and will be garbage collected when safe.
-    ///
-    /// 存储新值，使其对读者可见。
-    ///
-    /// 旧值已退休，将在安全时被垃圾回收。
+    /// Publish a new value. On `Err`, publication and version advancement
+    /// have **already happened**; only automatic reclamation failed.
+    /// Retry [`Self::try_collect`], never this write.
     #[inline]
-    pub fn store(&mut self, new_value: T) {
-        self.cell.store(new_value);
+    pub fn try_store(&mut self, new_value: T) -> Result<(), BarrierError> {
+        self.cell.try_store(new_value)
     }
 
     /// Get a reference to the current value (writer-only, no pinning required).
@@ -232,21 +341,12 @@ impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
         self.cell.get()
     }
 
-    /// Update the value using a closure.
-    ///
-    /// The closure receives the current value and should return the new value.
-    /// This is equivalent to `swap.store(f(swap.get()))` but more ergonomic.
-    ///
-    /// 使用闭包更新值。
-    ///
-    /// 闭包接收当前值并应返回新值。
-    /// 这相当于 `swap.store(f(swap.get()))` 但更符合人体工程学。
+    /// Run `f` once and publish the result. An error refers to subsequent
+    /// automatic collection, not the closure. The write has committed; only
+    /// retry [`Self::try_collect`]. A panic in `f` precedes publication.
     #[inline]
-    pub fn update<F>(&mut self, f: F)
-    where
-        F: FnOnce(&T) -> T,
-    {
-        self.cell.update(f);
+    pub fn try_update<F: FnOnce(&T) -> T>(&mut self, f: F) -> Result<(), BarrierError> {
+        self.cell.try_update(f)
     }
 
     /// Get the current global version.
@@ -281,16 +381,12 @@ impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
         self.cell.previous()
     }
 
-    /// Manually trigger garbage collection.
-    ///
-    /// This is usually not necessary as garbage is collected automatically.
-    ///
-    /// 手动触发垃圾回收。
-    ///
-    /// 通常不需要，因为垃圾会自动回收。
+    /// Reclaim eligible retired values. This does not publish a value or
+    /// increment the version. Safe to retry after a barrier failure; success
+    /// does not imply that pinned or recently retired values were freed.
     #[inline]
-    pub fn collect(&mut self) {
-        self.cell.collect();
+    pub fn try_collect(&mut self) -> Result<(), BarrierError> {
+        self.cell.try_collect()
     }
 
     /// Read the current value with RAII guard.
@@ -303,7 +399,7 @@ impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
     /// 返回一个可以解引用来访问值的 `ReadGuard`。
     /// 在守卫被 drop 之前，值是受保护的。
     #[inline]
-    pub fn load(&self) -> ReadGuard<'_, T, RP> {
+    pub fn load(&self) -> ReadGuard<'_, T, B> {
         self.local.load()
     }
 
@@ -314,6 +410,7 @@ impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
     /// # Example
     ///
     /// ```rust
+    /// # fn demo() {
     /// use smr_swap::SmrSwap;
     ///
     /// let swap = SmrSwap::new(String::from("hello"));
@@ -322,6 +419,9 @@ impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
     /// // Or: swap.load().cloned()
     /// let value: String = swap.load_cloned();
     /// assert_eq!(value, "hello");
+    /// # }
+    /// # #[cfg(swmr_loom)] loom::model(demo);
+    /// # #[cfg(not(swmr_loom))] demo();
     /// ```
     ///
     /// 加载当前值并克隆它。
@@ -335,60 +435,67 @@ impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
         self.load().cloned()
     }
 
-    /// Atomically swap the current value with a new one.
-    ///
-    /// Returns the old value.
-    ///
-    /// 原子地将当前值与新值交换。
-    ///
-    /// 返回旧的值。
+    /// Clone the old value once before publishing `new_value`. If automatic
+    /// collection fails the write has committed and the error owns the clone.
     #[inline]
-    pub fn swap(&mut self, new_value: T) -> T
+    pub fn try_swap(&mut self, new_value: T) -> Result<T, CommittedError<T>>
     where
         T: Clone,
     {
-        let old_value = self.cell.get().clone();
-        self.cell.store(new_value);
-        old_value
+        self.swap_with(|cell| cell.try_store(new_value))
     }
 
-    /// Apply a closure function to the current value and return the result.
-    ///
-    /// The closure receives a reference to the current value and returns a new value.
-    /// Returns a guard to the new value.
-    ///
-    /// 对当前值应用闭包函数并返回结果。
-    ///
-    /// 闭包接收当前值的引用，返回新值。
-    /// 返回新值的守卫。
+    /// Publish `f(current)` once, then pin the **new** value. If collection
+    /// failed, recover its guard from [`CommittedError::into_parts`].
     #[inline]
-    pub fn update_and_fetch<F>(&mut self, f: F) -> ReadGuard<'_, T, RP>
-    where
-        F: FnOnce(&T) -> T,
-    {
-        let new_value = f(self.cell.get());
-        self.cell.store(new_value);
-        self.local.load()
+    pub fn try_update_and_fetch(
+        &mut self,
+        f: impl FnOnce(&T) -> T,
+    ) -> Result<ReadGuard<'_, T, B>, CommittedError<ReadGuard<'_, T, B>>> {
+        self.update_and_fetch_with(|cell| cell.try_update(f))
     }
 
-    /// Apply a closure function to the current value with mutable access to both.
-    ///
-    /// The closure receives the current value and should return the new value.
-    /// Returns a guard to the old value (before update).
-    ///
-    /// 对当前值应用闭包函数，具有对两者的可变访问。
-    ///
-    /// 闭包接收当前值并应返回新值。
-    /// 返回旧值（更新前）的守卫。
+    /// Pin the **old** value before publishing `f(current)` once. If collection
+    /// failed, the error still carries that original guard. Drop it before
+    /// retrying [`Self::try_collect`]; do not rerun the update.
     #[inline]
-    pub fn fetch_and_update<F>(&mut self, f: F) -> ReadGuard<'_, T, RP>
+    pub fn try_fetch_and_update(
+        &mut self,
+        f: impl FnOnce(&T) -> T,
+    ) -> Result<ReadGuard<'_, T, B>, CommittedError<ReadGuard<'_, T, B>>> {
+        self.fetch_and_update_with(|cell| cell.try_update(f))
+    }
+
+    // Private write steps let tests model post-publication errors without
+    // replacing the backend. A step must commit exactly once, even on Err.
+    #[inline]
+    fn swap_with(
+        &mut self,
+        publish: impl FnOnce(&mut SwmrCell<T, B>) -> Result<(), BarrierError>,
+    ) -> Result<T, CommittedError<T>>
     where
-        F: FnOnce(&T) -> T,
+        T: Clone,
     {
-        let old_guard = self.local.load();
-        let new_value = f(self.cell.get());
-        self.cell.store(new_value);
-        old_guard
+        let old = self.cell.get().clone();
+        committed(publish(&mut self.cell), old)
+    }
+
+    #[inline]
+    fn update_and_fetch_with(
+        &mut self,
+        publish: impl FnOnce(&mut SwmrCell<T, B>) -> Result<(), BarrierError>,
+    ) -> Result<ReadGuard<'_, T, B>, CommittedError<ReadGuard<'_, T, B>>> {
+        let status = publish(&mut self.cell);
+        committed(status, self.local.load())
+    }
+
+    #[inline]
+    fn fetch_and_update_with(
+        &mut self,
+        publish: impl FnOnce(&mut SwmrCell<T, B>) -> Result<(), BarrierError>,
+    ) -> Result<ReadGuard<'_, T, B>, CommittedError<ReadGuard<'_, T, B>>> {
+        let old = self.local.load();
+        committed(publish(&mut self.cell), old)
     }
 }
 
@@ -396,7 +503,7 @@ impl<T: 'static, const RP: bool> SmrSwap<T, RP> {
 // LocalReader implementation
 // ============================================================================
 
-impl<T: 'static, const RP: bool> LocalReader<T, RP> {
+impl<T: 'static, B: Backend> LocalReader<T, B> {
     /// Read the current value with RAII guard.
     ///
     /// Returns a `ReadGuard` that holds the pin and the reference.
@@ -407,7 +514,7 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
     /// 返回一个持有 pin 和引用的 `ReadGuard`。
     /// 当守卫被 drop 时，pin 会自动释放。
     #[inline]
-    pub fn load(&self) -> ReadGuard<'_, T, RP> {
+    pub fn load(&self) -> ReadGuard<'_, T, B> {
         ReadGuard {
             inner: self.inner.pin(),
         }
@@ -456,7 +563,7 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
     ///
     /// 对当前值应用闭包函数，如果闭包返回 true 则返回 Some。
     #[inline]
-    pub fn filter<F>(&self, f: F) -> Option<ReadGuard<'_, T, RP>>
+    pub fn filter<F>(&self, f: F) -> Option<ReadGuard<'_, T, B>>
     where
         F: FnOnce(&T) -> bool,
     {
@@ -475,6 +582,7 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
     /// # Example
     ///
     /// ```rust
+    /// # fn demo() {
     /// use smr_swap::SmrSwap;
     ///
     /// let swap = SmrSwap::new(String::from("hello"));
@@ -484,6 +592,9 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
     /// // Or: local.load().cloned()
     /// let value: String = local.load_cloned();
     /// assert_eq!(value, "hello");
+    /// # }
+    /// # #[cfg(swmr_loom)] loom::model(demo);
+    /// # #[cfg(not(swmr_loom))] demo();
     /// ```
     ///
     /// 加载当前值并克隆它。
@@ -499,10 +610,10 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
 
     /// Create a new `ReaderFactory` from this `LocalReader`.
     ///
-    /// `ReaderFactory` is `Sync` + `Clone` and acts as a factory for `LocalReader`s.
+    /// `ReaderFactory` is cloneable and shareable for `T: Send + Sync`.
     /// 此方法等同于调用 `swap.reader_factory()`，但使用 `LocalReader` 对共享状态的引用。
     #[inline]
-    pub fn reader_factory(&self) -> ReaderFactory<T, RP> {
+    pub fn reader_factory(&self) -> ReaderFactory<T, B> {
         ReaderFactory {
             inner: self.inner.reader_factory(),
         }
@@ -511,20 +622,20 @@ impl<T: 'static, const RP: bool> LocalReader<T, RP> {
     /// Convert this `LocalReader` into a `ReaderFactory`.
     ///
     /// This consumes the `LocalReader` and returns a `ReaderFactory`
-    /// that can be sent to another thread to create new `LocalReader`s.
+    /// that can cross threads when `T: Send + Sync`.
     ///
     /// 将此 `LocalReader` 转换为 `ReaderFactory`。
     /// 这会消耗 `LocalReader` 并返回一个 `ReaderFactory`，
     /// 该 `ReaderFactory` 可以发送到另一个线程以创建新 `LocalReader`。
     #[inline]
-    pub fn into_swmr(self) -> ReaderFactory<T, RP> {
+    pub fn into_swmr(self) -> ReaderFactory<T, B> {
         ReaderFactory {
             inner: self.inner.into_swmr(),
         }
     }
 }
 
-impl<T: 'static, const RP: bool> Clone for LocalReader<T, RP> {
+impl<T: 'static, B: Backend> Clone for LocalReader<T, B> {
     #[inline]
     fn clone(&self) -> Self {
         LocalReader {
@@ -533,13 +644,13 @@ impl<T: 'static, const RP: bool> Clone for LocalReader<T, RP> {
     }
 }
 
-impl<T: 'static, const RP: bool> fmt::Debug for LocalReader<T, RP> {
+impl<T: 'static, B: Backend> fmt::Debug for LocalReader<T, B> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalReader")
             .field("is_pinned", &self.is_pinned())
             .field("version", &self.version())
-            .field("read_preferred", &RP)
+            .field("backend", &type_name::<B>())
             .finish()
     }
 }
@@ -548,10 +659,11 @@ impl<T: 'static, const RP: bool> fmt::Debug for LocalReader<T, RP> {
 // ReadGuard additional implementations
 // ============================================================================
 
-impl<T: 'static, const RP: bool> ReadGuard<'_, T, RP> {
-    /// Get the version that this guard is pinned to.
+impl<T: 'static, B: Backend> ReadGuard<'_, T, B> {
+    /// The protection lower bound, not the value's commit ID. A nested load
+    /// may see a newer pointer while retaining the outer guard's version.
     ///
-    /// 获取此守卫被 pin 到的版本。
+    /// 返回保护版本下界，而非值的提交编号。嵌套读取可能沿用外层版本。
     #[inline]
     pub fn version(&self) -> usize {
         self.inner.version()
@@ -564,11 +676,15 @@ impl<T: 'static, const RP: bool> ReadGuard<'_, T, RP> {
     /// # Example
     ///
     /// ```rust
+    /// # fn demo() {
     /// use smr_swap::SmrSwap;
     ///
     /// let swap = SmrSwap::new(42);
     /// let value: i32 = swap.load().cloned();
     /// assert_eq!(value, 42);
+    /// # }
+    /// # #[cfg(swmr_loom)] loom::model(demo);
+    /// # #[cfg(not(swmr_loom))] demo();
     /// ```
     ///
     /// 克隆内部值并返回。
@@ -598,20 +714,20 @@ impl<T: 'static, const RP: bool> ReadGuard<'_, T, RP> {
     }
 }
 
-impl<T: 'static, const RP: bool> AsRef<T> for ReadGuard<'_, T, RP> {
+impl<T: 'static, B: Backend> AsRef<T> for ReadGuard<'_, T, B> {
     #[inline]
     fn as_ref(&self) -> &T {
         self.deref()
     }
 }
 
-impl<T: fmt::Debug + 'static, const RP: bool> fmt::Debug for ReadGuard<'_, T, RP> {
+impl<T: fmt::Debug + 'static, B: Backend> fmt::Debug for ReadGuard<'_, T, B> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadGuard")
             .field("value", &self.deref())
             .field("version", &self.version())
-            .field("read_preferred", &RP)
+            .field("backend", &type_name::<B>())
             .finish()
     }
 }
@@ -621,7 +737,7 @@ impl<T: fmt::Debug + 'static, const RP: bool> fmt::Debug for ReadGuard<'_, T, RP
 // 标准 trait 实现
 // ============================================================================
 
-impl<T: Default + 'static> Default for SmrSwap<T, false> {
+impl<T: Default + 'static> Default for SmrSwap<T, Portable> {
     /// Create a new SmrSwap with the default value.
     ///
     /// 使用默认值创建一个新的 SmrSwap。
@@ -631,7 +747,7 @@ impl<T: Default + 'static> Default for SmrSwap<T, false> {
     }
 }
 
-impl<T: 'static> From<T> for SmrSwap<T, false> {
+impl<T: 'static> From<T> for SmrSwap<T, Portable> {
     /// Create a new SmrSwap from a value.
     ///
     /// 从一个值创建一个新的 SmrSwap。
@@ -641,17 +757,17 @@ impl<T: 'static> From<T> for SmrSwap<T, false> {
     }
 }
 
-impl<T: fmt::Debug + 'static, const RP: bool> fmt::Debug for SmrSwap<T, RP> {
+impl<T: fmt::Debug + 'static, B: Backend> fmt::Debug for SmrSwap<T, B> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SmrSwap")
             .field("value", self.get())
             .field("version", &self.version())
             .field("garbage_count", &self.garbage_count())
-            .field("read_preferred", &RP)
+            .field("backend", &type_name::<B>())
             .finish()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(swmr_loom)))]
 mod tests;

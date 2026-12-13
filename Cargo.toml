@@ -1,6 +1,6 @@
 [package]
 name = "smr-swap"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 authors = ["Shao G. <shaogme@gmail.com>"]
 description = "A minimal-locking, high-performance Single-Writer Multiple-Reader swap container using version-based memory reclamation"
@@ -19,12 +19,24 @@ tokio = { version = "1.50", features = ["full"] }
 default = ["std"]
 std = ["swmr-cell/std"]
 spin = ["swmr-cell/spin"]
-loom = ["dep:loom", "swmr-cell/loom"]
+loom = ["dep:loom"]
 
 [dependencies]
+swmr-cell = { version = "0.4.1", default-features = false }
+
+# In a graph-wide swmr_loom build, enable the cell's modeled atomics.
+# Do not enable swmr-cell/loom (which implies std) in a native build.
+[target.'cfg(swmr_loom)'.dependencies]
 loom = { version = "0.7", optional = true }
-swmr-cell = { version = "0.3.2", default-features = false }
+swmr-cell = { version = "0.4.1", default-features = false, features = ["loom"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(swmr_loom)"] }
 
 [[bench]]
 name = "comparison"
+harness = false
+
+[[bench]]
+name = "backends"
 harness = false

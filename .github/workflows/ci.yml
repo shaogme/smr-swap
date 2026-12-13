@@ -36,27 +36,69 @@ jobs:
             command: cargo clippy --locked --all-targets --no-default-features --features spin -- -D warnings
           - name: loom
             command: cargo clippy --locked --all-targets --features loom -- -D warnings
+            rustflags: --cfg swmr_loom
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - run: ${{ matrix.command }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
 
   test:
     name: test (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: default
+          - name: default (Linux, accelerated required)
+            os: ubuntu-latest
             command: cargo test --locked
+          - name: native backend (Windows, accelerated required)
+            os: windows-latest
+            command: cargo test --locked --test backends
+          - name: all features (native)
+            os: ubuntu-latest
+            command: cargo test --locked --all-features
           - name: spin (no default features)
+            os: ubuntu-latest
             command: cargo test --locked --no-default-features --features spin
           - name: loom
-            command: cargo test --locked --features loom --test loom_tests
+            os: ubuntu-latest
+            rustflags: --cfg swmr_loom
+            command: cargo test --locked --features loom
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: ${{ matrix.command }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          RUSTDOCFLAGS: ${{ matrix.rustflags }}
+          SWMR_REQUIRE_ACCELERATED: '1'
+
+  checks:
+    name: no_std, documentation and benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabi
+      - run: cargo check --locked --lib --no-default-features --features spin --target thumbv7em-none-eabi
+      - run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo bench --locked --no-run
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri test --locked --lib portable_lifecycle
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
