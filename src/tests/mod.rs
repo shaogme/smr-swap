@@ -8,3 +8,4 @@
 mod advanced_tests;
 mod basic_tests;
 mod concurrent_tests;
+mod portable_lifecycle;

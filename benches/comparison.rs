@@ -1,8 +1,8 @@
 use arc_swap::ArcSwap;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use smr_swap::SmrSwap;
+use smr_swap::{Accelerated, Backend, LocalReader, Portable, SmrSwap};
 use std::hint::black_box;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Barrier, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,30 +35,59 @@ fn create_indexed_data(i: u64, size: usize) -> Vec<u32> {
 
 /// SmrSwap 操作
 mod smr_ops {
-    use smr_swap::LocalReader;
-
     use super::*;
 
     #[inline]
-    pub fn new(size: usize) -> SmrSwap<Vec<u32>> {
-        SmrSwap::new(create_data(size))
+    pub fn new<B: Backend + Copy>(size: usize, backend: B) -> SmrSwap<Vec<u32>, B> {
+        SmrSwap::with_backend(create_data(size), backend)
     }
 
     #[inline]
-    pub fn create_readers(swap: &SmrSwap<Vec<u32>>, count: usize) -> Vec<LocalReader<Vec<u32>>> {
+    pub fn create_readers<B: Backend + Copy>(
+        swap: &SmrSwap<Vec<u32>, B>,
+        count: usize,
+    ) -> Vec<LocalReader<Vec<u32>, B>> {
         (0..count).map(|_| swap.local_reader()).collect()
     }
 
     #[inline]
-    pub fn read(local: &LocalReader<Vec<u32>>) {
+    pub fn read<B: Backend>(local: &LocalReader<Vec<u32>, B>) {
         let guard = local.load();
         black_box(&*guard);
     }
 
     #[inline]
-    pub fn write(swap: &mut SmrSwap<Vec<u32>>, i: u64, size: usize) {
-        swap.store(create_indexed_data(i, size));
+    pub fn write<B: Backend>(swap: &mut SmrSwap<Vec<u32>, B>, i: u64, size: usize) {
+        swap.try_store(create_indexed_data(i, size))
+            .expect("SMR-Swap barrier failed during benchmark");
     }
+}
+
+fn accelerated_backend() -> Option<Accelerated> {
+    // Probe once outside timed loops and reuse the validated backend.
+    static BACKEND: OnceLock<Option<Accelerated>> = OnceLock::new();
+    *BACKEND.get_or_init(|| match Accelerated::try_init() {
+        Ok(backend) => Some(backend),
+        Err(error) => {
+            eprintln!("Skipping Accelerated comparisons: {error}");
+            None
+        }
+    })
+}
+
+macro_rules! for_each_backend {
+    ($backend_name:ident, $backend:ident, $body:block) => {{
+        {
+            let $backend_name = "portable";
+            let $backend = Portable;
+            $body
+        }
+        if let Some(accelerated) = accelerated_backend() {
+            let $backend_name = "accelerated";
+            let $backend = accelerated;
+            $body
+        }
+    }};
 }
 
 /// ArcSwap 操作
@@ -145,12 +174,30 @@ mod rwlock_ops {
 fn bench_handle_ops(c: &mut Criterion) {
     let mut group = c.benchmark_group("handle_ops");
 
-    // 1. Clone 性能
-    group.bench_function("smr_swap_local_clone", |b| {
-        let swap = smr_ops::new(DATA_SIZE);
-        let local = swap.local_reader();
-        b.iter(|| {
-            let _ = black_box(local.clone());
+    for_each_backend!(backend_name, backend, {
+        group.bench_function(
+            BenchmarkId::new("smr_swap_local_clone", backend_name),
+            |b| {
+                let swap = smr_ops::new(DATA_SIZE, backend);
+                let local = swap.local_reader();
+                b.iter(|| {
+                    let _ = black_box(local.clone());
+                });
+            },
+        );
+        group.bench_function(BenchmarkId::new("smr_swap_is_pinned", backend_name), |b| {
+            let swap = smr_ops::new(DATA_SIZE, backend);
+            let local = swap.local_reader();
+            b.iter(|| {
+                let _ = black_box(local.is_pinned());
+            });
+        });
+        group.bench_function(BenchmarkId::new("smr_swap_version", backend_name), |b| {
+            let swap = smr_ops::new(DATA_SIZE, backend);
+            let local = swap.local_reader();
+            b.iter(|| {
+                let _ = black_box(local.version());
+            });
         });
     });
 
@@ -168,23 +215,6 @@ fn bench_handle_ops(c: &mut Criterion) {
         });
     });
 
-    // 2. SmrSwap Local 特有操作
-    group.bench_function("smr_swap_is_pinned", |b| {
-        let swap = smr_ops::new(DATA_SIZE);
-        let local = swap.local_reader();
-        b.iter(|| {
-            let _ = black_box(local.is_pinned());
-        });
-    });
-
-    group.bench_function("smr_swap_version", |b| {
-        let swap = smr_ops::new(DATA_SIZE);
-        let local = swap.local_reader();
-        b.iter(|| {
-            let _ = black_box(local.version());
-        });
-    });
-
     group.finish();
 }
 
@@ -194,9 +224,11 @@ fn bench_handle_ops(c: &mut Criterion) {
 fn bench_creation(c: &mut Criterion) {
     let mut group = c.benchmark_group("creation");
 
-    group.bench_function("smr_swap", |b| {
-        b.iter(|| {
-            let _ = black_box(smr_ops::new(DATA_SIZE));
+    for_each_backend!(backend_name, backend, {
+        group.bench_function(BenchmarkId::new("smr_swap", backend_name), |b| {
+            b.iter(|| {
+                let _ = black_box(smr_ops::new(DATA_SIZE, backend));
+            });
         });
     });
 
@@ -221,11 +253,13 @@ fn bench_creation(c: &mut Criterion) {
 fn bench_drop(c: &mut Criterion) {
     let mut group = c.benchmark_group("drop");
 
-    group.bench_function("smr_swap", |b| {
-        b.iter_with_setup(
-            || smr_ops::new(DATA_SIZE),
-            |swap| std::mem::drop(black_box(swap)),
-        );
+    for_each_backend!(backend_name, backend, {
+        group.bench_function(BenchmarkId::new("smr_swap", backend_name), |b| {
+            b.iter_with_setup(
+                || smr_ops::new(DATA_SIZE, backend),
+                |swap| std::mem::drop(black_box(swap)),
+            );
+        });
     });
 
     group.bench_function("arc_swap", |b| {
@@ -252,10 +286,12 @@ fn bench_single_thread_read(c: &mut Criterion) {
     let mut group = c.benchmark_group("single_thread_read");
     group.sample_size(100);
 
-    group.bench_function("smr_swap", |b| {
-        let swap = smr_ops::new(DATA_SIZE);
-        let local = swap.local_reader();
-        b.iter(|| smr_ops::read(&local));
+    for_each_backend!(backend_name, backend, {
+        group.bench_function(BenchmarkId::new("smr_swap", backend_name), |b| {
+            let swap = smr_ops::new(DATA_SIZE, backend);
+            let local = swap.local_reader();
+            b.iter(|| smr_ops::read(&local));
+        });
     });
 
     group.bench_function("arc_swap", |b| {
@@ -273,12 +309,14 @@ fn bench_single_thread_write(c: &mut Criterion) {
     let mut group = c.benchmark_group("single_thread_write");
     group.sample_size(100);
 
-    group.bench_function("smr_swap", |b| {
-        let mut swap = smr_ops::new(DATA_SIZE);
-        let mut counter = 0u64;
-        b.iter(|| {
-            counter += 1;
-            smr_ops::write(&mut swap, counter, DATA_SIZE);
+    for_each_backend!(backend_name, backend, {
+        group.bench_function(BenchmarkId::new("smr_swap", backend_name), |b| {
+            let mut swap = smr_ops::new(DATA_SIZE, backend);
+            let mut counter = 0u64;
+            b.iter(|| {
+                counter += 1;
+                smr_ops::write(&mut swap, counter, DATA_SIZE);
+            });
         });
     });
 
@@ -302,28 +340,30 @@ fn bench_multi_thread_read(c: &mut Criterion) {
     group.sample_size(50);
 
     for num_readers in [2, 4, 8] {
-        group.bench_with_input(
-            BenchmarkId::new("smr_swap", num_readers),
-            &num_readers,
-            |b, &num_readers| {
-                b.iter_custom(|iters| {
-                    let swap = smr_ops::new(DATA_SIZE);
-                    let readers = smr_ops::create_readers(&swap, num_readers);
+        for_each_backend!(backend_name, backend, {
+            group.bench_with_input(
+                BenchmarkId::new(format!("smr_swap/{backend_name}"), num_readers),
+                &num_readers,
+                |b, &num_readers| {
+                    b.iter_custom(|iters| {
+                        let swap = smr_ops::new(DATA_SIZE, backend);
+                        let readers = smr_ops::create_readers(&swap, num_readers);
 
-                    let start = Instant::now();
-                    thread::scope(|s| {
-                        for reader in readers {
-                            s.spawn(move || {
-                                for _ in 0..iters {
-                                    smr_ops::read(&reader);
-                                }
-                            });
-                        }
+                        let start = Instant::now();
+                        thread::scope(|s| {
+                            for reader in readers {
+                                s.spawn(move || {
+                                    for _ in 0..iters {
+                                        smr_ops::read(&reader);
+                                    }
+                                });
+                            }
+                        });
+                        start.elapsed()
                     });
-                    start.elapsed()
-                });
-            },
-        );
+                },
+            );
+        });
 
         group.bench_with_input(
             BenchmarkId::new("arc_swap", num_readers),
@@ -360,34 +400,36 @@ fn bench_mixed_read_write(c: &mut Criterion) {
     group.sample_size(30);
 
     for num_readers in [2, 4, 8] {
-        group.bench_with_input(
-            BenchmarkId::new("smr_swap", num_readers),
-            &num_readers,
-            |b, &num_readers| {
-                b.iter_custom(|iters| {
-                    let mut swap = smr_ops::new(DATA_SIZE);
-                    let readers = smr_ops::create_readers(&swap, num_readers);
+        for_each_backend!(backend_name, backend, {
+            group.bench_with_input(
+                BenchmarkId::new(format!("smr_swap/{backend_name}"), num_readers),
+                &num_readers,
+                |b, &num_readers| {
+                    b.iter_custom(|iters| {
+                        let mut swap = smr_ops::new(DATA_SIZE, backend);
+                        let readers = smr_ops::create_readers(&swap, num_readers);
 
-                    let start = Instant::now();
-                    thread::scope(|s| {
-                        s.spawn(|| {
-                            for i in 0..iters {
-                                smr_ops::write(&mut swap, i, DATA_SIZE);
-                            }
-                        });
-
-                        for reader in readers {
-                            s.spawn(move || {
-                                for _ in 0..iters {
-                                    smr_ops::read(&reader);
+                        let start = Instant::now();
+                        thread::scope(|s| {
+                            s.spawn(|| {
+                                for i in 0..iters {
+                                    smr_ops::write(&mut swap, i, DATA_SIZE);
                                 }
                             });
-                        }
+
+                            for reader in readers {
+                                s.spawn(move || {
+                                    for _ in 0..iters {
+                                        smr_ops::read(&reader);
+                                    }
+                                });
+                            }
+                        });
+                        start.elapsed()
                     });
-                    start.elapsed()
-                });
-            },
-        );
+                },
+            );
+        });
 
         group.bench_with_input(
             BenchmarkId::new("arc_swap", num_readers),
@@ -465,41 +507,44 @@ fn bench_multi_writer_multi_reader(c: &mut Criterion) {
             },
         );
 
-        group.bench_with_input(
-            BenchmarkId::new("smr_swap", num_readers),
-            &num_readers,
-            |b, &num_readers| {
-                b.iter_custom(|iters| {
-                    let swap = Arc::new(Mutex::new(smr_ops::new(DATA_SIZE)));
-                    let readers: Vec<_> = (0..num_readers)
-                        .map(|_| swap.lock().unwrap().local_reader())
-                        .collect();
+        for_each_backend!(backend_name, backend, {
+            group.bench_with_input(
+                BenchmarkId::new(format!("smr_swap/{backend_name}"), num_readers),
+                &num_readers,
+                |b, &num_readers| {
+                    b.iter_custom(|iters| {
+                        let swap = Arc::new(Mutex::new(smr_ops::new(DATA_SIZE, backend)));
+                        let readers: Vec<_> = (0..num_readers)
+                            .map(|_| swap.lock().unwrap().local_reader())
+                            .collect();
 
-                    let start = Instant::now();
-                    thread::scope(|s| {
-                        for _ in 0..NUM_WRITERS {
-                            let swap = swap.clone();
-                            s.spawn(move || {
-                                for i in 0..iters {
-                                    swap.lock()
-                                        .unwrap()
-                                        .store(create_indexed_data(i, DATA_SIZE));
-                                }
-                            });
-                        }
+                        let start = Instant::now();
+                        thread::scope(|s| {
+                            for _ in 0..NUM_WRITERS {
+                                let swap = swap.clone();
+                                s.spawn(move || {
+                                    for i in 0..iters {
+                                        swap.lock()
+                                            .unwrap()
+                                            .try_store(create_indexed_data(i, DATA_SIZE))
+                                            .expect("SMR-Swap barrier failed during benchmark");
+                                    }
+                                });
+                            }
 
-                        for reader in readers {
-                            s.spawn(move || {
-                                for _ in 0..iters {
-                                    smr_ops::read(&reader);
-                                }
-                            });
-                        }
+                            for reader in readers {
+                                s.spawn(move || {
+                                    for _ in 0..iters {
+                                        smr_ops::read(&reader);
+                                    }
+                                });
+                            }
+                        });
+                        start.elapsed()
                     });
-                    start.elapsed()
-                });
-            },
-        );
+                },
+            );
+        });
 
         group.bench_with_input(
             BenchmarkId::new("arc_swap", num_readers),
@@ -538,29 +583,36 @@ fn bench_multi_writer_multi_reader(c: &mut Criterion) {
 }
 
 // ============================================================================
-// 基准测试 6: 读取延迟（持有读取守卫期间的写入）
+// 基准测试 6: 读取者持有守卫期间的写入成本
 // ============================================================================
-fn bench_read_latency_with_held_guard(c: &mut Criterion) {
-    let mut group = c.benchmark_group("read_latency_with_held_guard");
+fn bench_writes_with_held_guard(c: &mut Criterion) {
+    let mut group = c.benchmark_group("writes_with_held_guard");
     group.sample_size(50);
 
-    group.bench_function("smr_swap", |b| {
-        let mut swap = smr_ops::new(DATA_SIZE);
+    for_each_backend!(backend_name, backend, {
+        group.bench_function(BenchmarkId::new("smr_swap", backend_name), |b| {
+            let mut swap = smr_ops::new(DATA_SIZE, backend);
 
-        b.iter_custom(|iters| {
-            let reader = swap.local_reader();
-            let start = Instant::now();
-            thread::scope(|s| {
-                s.spawn(move || {
-                    let _guard = reader.load();
-                    std::thread::sleep(Duration::from_micros(GUARD_HOLD_MICROS));
+            b.iter_custom(|iters| {
+                let reader = swap.local_reader();
+                let start = Instant::now();
+                let ready = Arc::new(Barrier::new(2));
+                thread::scope(|s| {
+                    let reader_ready = ready.clone();
+                    s.spawn(move || {
+                        let _guard = reader.load();
+                        reader_ready.wait();
+                        std::thread::sleep(Duration::from_micros(GUARD_HOLD_MICROS));
+                    });
+
+                    // Start writes only after the reader has pinned its guard.
+                    ready.wait();
+                    for i in 0..iters {
+                        smr_ops::write(&mut swap, i, DATA_SIZE);
+                    }
                 });
-
-                for i in 0..iters {
-                    smr_ops::write(&mut swap, i, DATA_SIZE);
-                }
+                start.elapsed()
             });
-            start.elapsed()
         });
     });
 
@@ -569,13 +621,18 @@ fn bench_read_latency_with_held_guard(c: &mut Criterion) {
 
         b.iter_custom(|iters| {
             let start = Instant::now();
+            let ready = Arc::new(Barrier::new(2));
             thread::scope(|s| {
                 let reader = arc_swap.clone();
+                let reader_ready = ready.clone();
                 s.spawn(move || {
                     let _guard = reader.load();
+                    reader_ready.wait();
                     std::thread::sleep(Duration::from_micros(GUARD_HOLD_MICROS));
                 });
 
+                // Match the SMR-Swap held-guard setup.
+                ready.wait();
                 for i in 0..iters {
                     arc_ops::write(&arc_swap, i, DATA_SIZE);
                 }
@@ -594,26 +651,28 @@ fn bench_batch_read(c: &mut Criterion) {
     let mut group = c.benchmark_group("batch_read");
     group.sample_size(50);
 
-    group.bench_function("smr_swap_batch", |b| {
-        let swap = smr_ops::new(DATA_SIZE);
+    for_each_backend!(backend_name, backend, {
+        group.bench_function(BenchmarkId::new("smr_swap_batch", backend_name), |b| {
+            let swap = smr_ops::new(DATA_SIZE, backend);
 
-        b.iter_custom(|iters| {
-            let locals = smr_ops::create_readers(&swap, BATCH_THREADS);
+            b.iter_custom(|iters| {
+                let locals = smr_ops::create_readers(&swap, BATCH_THREADS);
 
-            let start = Instant::now();
-            thread::scope(|s| {
-                for local in locals {
-                    s.spawn(move || {
-                        for _ in 0..iters {
-                            let guard = local.load();
-                            for _ in 0..BATCH_SIZE {
-                                black_box(&*guard);
+                let start = Instant::now();
+                thread::scope(|s| {
+                    for local in locals {
+                        s.spawn(move || {
+                            for _ in 0..iters {
+                                let guard = local.load();
+                                for _ in 0..BATCH_SIZE {
+                                    black_box(&*guard);
+                                }
                             }
-                        }
-                    });
-                }
+                        });
+                    }
+                });
+                start.elapsed()
             });
-            start.elapsed()
         });
     });
 
@@ -643,36 +702,38 @@ fn bench_batch_read(c: &mut Criterion) {
 }
 
 // ============================================================================
-// 基准测试 8: 内存分配压力下的读取
+// 基准测试 8: 内存分配压力下的并发读写
 // ============================================================================
 fn bench_read_under_memory_pressure(c: &mut Criterion) {
     let mut group = c.benchmark_group("read_under_memory_pressure");
     group.sample_size(50);
 
-    group.bench_function("smr_swap", |b| {
-        let mut swap = smr_ops::new(LARGE_DATA_SIZE);
+    for_each_backend!(backend_name, backend, {
+        group.bench_function(BenchmarkId::new("smr_swap", backend_name), |b| {
+            let mut swap = smr_ops::new(LARGE_DATA_SIZE, backend);
 
-        // 预热：积累垃圾
-        for i in 0..PRESSURE_WARMUP {
-            smr_ops::write(&mut swap, i as u64, LARGE_DATA_SIZE);
-        }
+            // Warm up the collection path before measurement.
+            for i in 0..PRESSURE_WARMUP {
+                smr_ops::write(&mut swap, i as u64, LARGE_DATA_SIZE);
+            }
 
-        b.iter_custom(|iters| {
-            let reader = swap.local_reader();
+            b.iter_custom(|iters| {
+                let reader = swap.local_reader();
 
-            let start = Instant::now();
-            thread::scope(|s| {
-                s.spawn(move || {
-                    for _ in 0..iters {
-                        smr_ops::read(&reader);
+                let start = Instant::now();
+                thread::scope(|s| {
+                    s.spawn(move || {
+                        for _ in 0..iters {
+                            smr_ops::read(&reader);
+                        }
+                    });
+
+                    for i in 0..iters {
+                        smr_ops::write(&mut swap, i, LARGE_DATA_SIZE);
                     }
                 });
-
-                for i in 0..iters {
-                    smr_ops::write(&mut swap, i, LARGE_DATA_SIZE);
-                }
+                start.elapsed()
             });
-            start.elapsed()
         });
     });
 
@@ -722,37 +783,39 @@ fn bench_swmr_read_write_ratio(c: &mut Criterion) {
     ];
 
     for &(read_mult, write_mult, ratio_name) in RATIOS {
-        group.bench_with_input(
-            BenchmarkId::new("smr_swap", ratio_name),
-            &(read_mult, write_mult),
-            |b, &(read_mult, write_mult)| {
-                b.iter_custom(|iters| {
-                    let mut swap = smr_ops::new(DATA_SIZE);
-                    let readers = smr_ops::create_readers(&swap, NUM_READERS);
+        for_each_backend!(backend_name, backend, {
+            group.bench_with_input(
+                BenchmarkId::new(format!("smr_swap/{backend_name}"), ratio_name),
+                &(read_mult, write_mult),
+                |b, &(read_mult, write_mult)| {
+                    b.iter_custom(|iters| {
+                        let mut swap = smr_ops::new(DATA_SIZE, backend);
+                        let readers = smr_ops::create_readers(&swap, NUM_READERS);
 
-                    let read_iters = iters * read_mult as u64;
-                    let write_iters = iters * write_mult as u64;
+                        let read_iters = iters * read_mult as u64;
+                        let write_iters = iters * write_mult as u64;
 
-                    let start = Instant::now();
-                    thread::scope(|s| {
-                        s.spawn(|| {
-                            for i in 0..write_iters {
-                                smr_ops::write(&mut swap, i, DATA_SIZE);
-                            }
-                        });
-
-                        for reader in readers {
-                            s.spawn(move || {
-                                for _ in 0..read_iters {
-                                    smr_ops::read(&reader);
+                        let start = Instant::now();
+                        thread::scope(|s| {
+                            s.spawn(|| {
+                                for i in 0..write_iters {
+                                    smr_ops::write(&mut swap, i, DATA_SIZE);
                                 }
                             });
-                        }
+
+                            for reader in readers {
+                                s.spawn(move || {
+                                    for _ in 0..read_iters {
+                                        smr_ops::read(&reader);
+                                    }
+                                });
+                            }
+                        });
+                        start.elapsed()
                     });
-                    start.elapsed()
-                });
-            },
-        );
+                },
+            );
+        });
 
         group.bench_with_input(
             BenchmarkId::new("arc_swap", ratio_name),
@@ -867,7 +930,7 @@ criterion_group!(
     bench_mixed_read_write,
     bench_batch_read,
     bench_multi_writer_multi_reader,
-    bench_read_latency_with_held_guard,
+    bench_writes_with_held_guard,
     bench_read_under_memory_pressure,
     bench_swmr_read_write_ratio,
 );
