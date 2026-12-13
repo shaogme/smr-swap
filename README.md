@@ -150,6 +150,7 @@ for i in 0..3 {
     });
 }
 ```
+
 ### Read-Preferred Mode
 
 For read-heavy workloads where read performance is critical, use `new_read_preferred()`:
@@ -172,7 +173,7 @@ swap.store(100);
 ### Type Hierarchy
 
 | Type | Role | Key Methods |
-|------|------|-------------|
+| ------ | ------ | ------------- |
 | `SmrSwap<T, RP>` | Main container, holds data and write capability | `new()`, `new_read_preferred()`, `store()`, `get()`, `load()`, `local_reader()`, `swap()` |
 | `LocalReader<T, RP>` | Thread-local read handle | `load()`, `map()`, `filter()`, `is_pinned()`, `version()` |
 | `ReaderFactory<T, RP>` | Cross-thread reader factory | `local_reader()` |
@@ -186,6 +187,7 @@ SmrSwap  ──local_reader()──►  LocalReader<T, RP>  ──load()──�
 ### Why LocalReader?
 
 `LocalReader<T, RP>` is a thread-local read handle:
+
 - Each thread should create its own `LocalReader<T, RP>` and reuse it
 - `LocalReader<T, RP>` is `Send` but not `Sync`, should not be shared across threads
 - Contains thread-local version tracking for safe memory reclamation
@@ -197,7 +199,7 @@ SmrSwap  ──local_reader()──►  LocalReader<T, RP>  ──load()──�
 Main entry point, holds data and write capability. `RP` defaults to `false` (Write-Preferred).
 
 | Method | Description |
-|--------|-------------|
+| -------- | ------------- |
 | `new(initial: T) -> SmrSwap<T, false>` | Create a new Write-Preferred container |
 | `new_read_preferred(initial: T) -> SmrSwap<T, true>` | Create a new Read-Preferred container |
 | `local_reader() -> LocalReader<T, RP>` | Create a thread-local read handle |
@@ -220,7 +222,7 @@ Main entry point, holds data and write capability. `RP` defaults to `false` (Wri
 Thread-local read handle.
 
 | Method | Description |
-|--------|-------------|
+| -------- | ------------- |
 | `load() -> ReadGuard<T, RP>` | Read current value, returns RAII guard |
 | `load_cloned() -> T` | Load and clone the current value (requires `T: Clone`) |
 | `map<F, U>(f: F) -> U` | Apply function to value and return result |
@@ -245,7 +247,7 @@ A sharable factory for `LocalReader`.
 RAII guard, implements `Deref<Target = T>` and `AsRef<T>`, protects data from reclamation while guard is alive.
 
 | Method | Description |
-|--------|-------------|
+| -------- | ------------- |
 | `version() -> usize` | Get the version this guard is pinned to |
 | `cloned() -> T` | Clone the inner value and return it (requires `T: Clone`) |
 | `into_inner() -> T` | Consume the guard and return cloned value (requires `T: Clone`) |
@@ -254,7 +256,7 @@ RAII guard, implements `Deref<Target = T>` and `AsRef<T>`, protects data from re
 ### Standard Trait Implementations
 
 | Type | Traits |
-|------|--------|
+| ------ | -------- |
 | `SmrSwap<T, RP>` | `Default` (requires `T: Default`), `From<T>`, `Debug` (requires `T: Debug`) |
 | `LocalReader<T, RP>` | `Clone`, `Send`, `Debug` |
 | `ReaderFactory<T, RP>` | `Clone`, `Sync`, `Send`, `Debug` |
@@ -269,7 +271,7 @@ Benchmark results comparing SMR-Swap against `arc-swap` (Windows, Bench mode, In
 ### Benchmark Summary
 
 | Scenario | SMR-Swap (Write-Pref) | SMR-Swap (Read-Pref) | ArcSwap |
-|----------|-----------------------|----------------------|---------|
+| ---------- | ----------------------- | ---------------------- | --------- |
 | Single-Thread Read | **4.49 ns** | **0.90 ns** | 9.19 ns |
 | Single-Thread Write | **54.84 ns** | 89.81 ns | 104.05 ns |
 | Multi-Thread Read (2) | **4.81 ns** | **0.90 ns** | 9.23 ns |
@@ -285,7 +287,7 @@ Benchmark results comparing SMR-Swap against `arc-swap` (Windows, Bench mode, In
 ### Single-Writer Read/Write Ratio (1 Writer + 2 Readers)
 
 | R/W Ratio | SMR-Swap (Write-Pref) | SMR-Swap (Read-Pref) | RwLock | Mutex |
-|-----------|-----------------------|----------------------|--------|-------|
+| ----------- | ----------------------- | ---------------------- | -------- | ------- |
 | 100:1 | 572.00 ns | 251.49 ns | 5.60 µs | 6.08 µs |
 | 10:1 | 144.41 ns | 101.09 ns | 634.45 ns | 713.28 ns |
 | 1:1 | 66.59 ns | 87.26 ns | 129.66 ns | 127.39 ns |
@@ -295,7 +297,7 @@ Benchmark results comparing SMR-Swap against `arc-swap` (Windows, Bench mode, In
 ### Multi-Writer Multi-Reader (SMR-Swap wrapped in Mutex)
 
 | Config | SMR-Swap (Write-Pref) | SMR-Swap (Read-Pref) | Mutex | ArcSwap |
-|--------|-----------------------|----------------------|-------|---------|
+| -------- | ----------------------- | ---------------------- | ------- | --------- |
 | 4W+4R | 506.46 ns | 2.03 µs | 497.52 ns | 1.93 µs |
 | 4W+8R | 516.46 ns | 2.10 µs | 818.02 ns | 2.24 µs |
 | 4W+16R | 516.20 ns | 2.04 µs | 1.26 µs | 2.93 µs |
@@ -303,7 +305,7 @@ Benchmark results comparing SMR-Swap against `arc-swap` (Windows, Bench mode, In
 ### Operational Overhead
 
 | Operation | SMR-Swap (Write-Pref) | SMR-Swap (Read-Pref) | ArcSwap | Mutex |
-|-----------|-----------------------|----------------------|---------|-------|
+| ----------- | ----------------------- | ---------------------- | --------- | ------- |
 | Creation | ~152 ns | ~159 ns | ~131 ns | ~49 ns |
 | Drop | ~81 ns | ~78 ns | ~108 ns | ~41 ns |
 | Handle Clone | ~57 ns | ~57 ns | ~9 ns | ~9 ns |
@@ -343,6 +345,7 @@ Benchmark results comparing SMR-Swap against `arc-swap` (Windows, Bench mode, In
 ### Memory Management
 
 SMR-Swap uses `swmr-cell` for version-based memory reclamation:
+
 - Old values are automatically queued for reclamation on write
 - Memory is reclaimed when no readers reference old values
 - Use `collect()` to manually trigger reclamation
@@ -351,7 +354,7 @@ SMR-Swap uses `swmr-cell` for version-based memory reclamation:
 
 This project is licensed under either of
 
- * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
- * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
 
 at your option.

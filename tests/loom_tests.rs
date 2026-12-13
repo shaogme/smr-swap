@@ -15,7 +15,7 @@ use smr_swap::SmrSwap;
 fn loom_basic_update_read() {
     loom::model(|| {
         let mut swap = SmrSwap::new(0);
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         let t = thread::spawn(move || {
             let guard = reader.load();
@@ -35,7 +35,7 @@ fn loom_basic_update_read() {
 fn loom_multiple_updates_reads() {
     loom::model(|| {
         let mut swap = SmrSwap::new(0);
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         let t = thread::spawn(move || {
             for _ in 0..2 {
@@ -75,7 +75,7 @@ fn loom_smrswap_read() {
 fn loom_map() {
     loom::model(|| {
         let mut swap = SmrSwap::new(5);
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         let t = thread::spawn(move || {
             let res = reader.map(|v| v * 2);
@@ -93,7 +93,7 @@ fn loom_map() {
 fn loom_update_and_fetch() {
     loom::model(|| {
         let mut swap = SmrSwap::new(10);
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         let t = thread::spawn(move || {
             let guard = reader.load();
@@ -113,7 +113,7 @@ fn loom_update_and_fetch() {
 fn loom_fetch_and_update() {
     loom::model(|| {
         let mut swap = SmrSwap::new(10);
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         let t = thread::spawn(move || {
             let guard = reader.load();
@@ -136,7 +136,7 @@ fn loom_fetch_and_update() {
 fn loom_arc_swap() {
     loom::model(|| {
         let mut swap = SmrSwap::new(Arc::new(100));
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         let t = thread::spawn(move || {
             let guard = reader.load();
@@ -156,7 +156,7 @@ fn loom_arc_swap() {
 fn loom_filter() {
     loom::model(|| {
         let mut swap = SmrSwap::new(10);
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         let t = thread::spawn(move || {
             // Should find it if it's 10 or 20 (depending on timing)
@@ -188,7 +188,7 @@ fn loom_concurrent_readers() {
         // Create readers before spawning threads
         // 在生成线程之前创建读者
         for _ in 0..2 {
-            let reader = swap.local();
+            let reader = swap.local_reader();
             handles.push(thread::spawn(move || {
                 let guard = reader.load();
                 assert!(*guard == 0 || *guard == 1);
@@ -209,7 +209,7 @@ fn loom_concurrent_readers() {
 fn loom_guard_validity() {
     loom::model(|| {
         let mut swap = SmrSwap::new(0);
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         // Get guard before update
         let guard = reader.load();
@@ -233,7 +233,7 @@ fn loom_guard_validity() {
 fn loom_read_guard_clone() {
     loom::model(|| {
         let swap = SmrSwap::new(42);
-        let reader = swap.local();
+        let reader = swap.local_reader();
 
         let guard1 = reader.load();
         let guard2 = guard1.clone();
@@ -249,10 +249,10 @@ fn loom_read_guard_clone() {
 fn loom_smr_reader() {
     loom::model(|| {
         let mut swap = SmrSwap::new(0);
-        let smr_reader = swap.reader();
+        let smr_reader = swap.reader_factory();
 
         let t = thread::spawn(move || {
-            let local = smr_reader.local();
+            let local = smr_reader.local_reader();
             let guard = local.load();
             assert!(*guard == 0 || *guard == 1);
         });
@@ -262,18 +262,17 @@ fn loom_smr_reader() {
     });
 }
 
-/// Test: LocalReader share (create SmrReader)
-/// 测试：LocalReader share (创建 SmrReader)
+/// Test: Create a local reader from a reader factory on another thread
+/// 测试：在另一个线程中从 ReaderFactory 创建 LocalReader
 #[test]
-fn loom_share_reader() {
+fn loom_reader_factory() {
     loom::model(|| {
         let mut swap = SmrSwap::new(0);
-        let local = swap.local();
-        let smr_reader = local.share();
+        let reader_factory = swap.reader_factory();
 
         let t = thread::spawn(move || {
-            let local2 = smr_reader.local();
-            let guard = local2.load();
+            let local_reader = reader_factory.local_reader();
+            let guard = local_reader.load();
             assert!(*guard == 0 || *guard == 1);
         });
 
@@ -288,11 +287,11 @@ fn loom_share_reader() {
 fn loom_into_swmr() {
     loom::model(|| {
         let mut swap = SmrSwap::new(0);
-        let local = swap.local();
+        let local = swap.local_reader();
         let smr_reader = local.into_swmr();
 
         let t = thread::spawn(move || {
-            let local2 = smr_reader.local();
+            let local2 = smr_reader.local_reader();
             let guard = local2.load();
             assert!(*guard == 0 || *guard == 1);
         });

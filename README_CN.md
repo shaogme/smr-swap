@@ -150,6 +150,7 @@ for i in 0..3 {
     });
 }
 ```
+
 ### 读优先模式 (Read-Preferred Mode)
 
 对于读取极度频繁且对延迟极其敏感的场景，可以使用 `new_read_preferred()`：
@@ -172,7 +173,7 @@ swap.store(100);
 ### 类型层次
 
 | 类型 | 角色 | 关键方法 |
-|------|------|--------|
+| ------ | ------ | -------- |
 | `SmrSwap<T, RP>` | 主容器，持有数据和写入能力 | `new()`, `new_read_preferred()`, `store()`, `get()`, `load()`, `local_reader()`, `swap()` |
 | `LocalReader<T, RP>` | 线程本地读取句柄 | `load()`, `map()`, `filter()`, `is_pinned()`, `version()` |
 | `ReaderFactory<T, RP>` | 线程间共享的读取者工厂 | `local_reader()` |
@@ -186,6 +187,7 @@ SmrSwap  ──local()──►  LocalReader<T, RP>  ──load()──►  Read
 ### 为什么需要 LocalReader？
 
 `LocalReader<T, RP>` 是线程本地的读取句柄：
+
 - 每个线程应该创建自己的 `LocalReader<T, RP>` 并重复使用
 - `LocalReader<T, RP>` 是 `Send` 但不是 `Sync`，不应在线程间共享
 - 包含线程本地的版本追踪信息，用于安全的内存回收
@@ -197,7 +199,7 @@ SmrSwap  ──local()──►  LocalReader<T, RP>  ──load()──►  Read
 主入口点，持有数据和写入能力。`RP` 默认为 `false` (写优先)。
 
 | 方法 | 描述 |
-|------|------|
+| ------ | ------ |
 | `new(initial: T) -> SmrSwap<T, false>` | 创建新的写优先 (Write-Preferred) 容器 |
 | `new_read_preferred(initial: T) -> SmrSwap<T, true>` | 创建新的读优先 (Read-Preferred) 容器 |
 | `local_reader() -> LocalReader<T, RP>` | 创建线程本地的读取句柄 |
@@ -220,7 +222,7 @@ SmrSwap  ──local()──►  LocalReader<T, RP>  ──load()──►  Read
 线程本地的读取句柄。
 
 | 方法 | 描述 |
-|------|------|
+| ------ | ------ |
 | `load() -> ReadGuard<T, RP>` | 读取当前值，返回 RAII 守卫 |
 | `load_cloned() -> T` | 加载并克隆当前值（需要 `T: Clone`） |
 | `map<F, U>(f: F) -> U` | 对值应用函数并返回结果 |
@@ -245,7 +247,7 @@ SmrSwap  ──local()──►  LocalReader<T, RP>  ──load()──►  Read
 RAII 守卫，实现 `Deref<Target = T>` and `AsRef<T>`，在守卫存活期间保护数据不被回收。
 
 | 方法 | 描述 |
-|------|------|
+| ------ | ------ |
 | `version() -> usize` | 获取此守卫被 pin 到的版本 |
 | `cloned() -> T` | 克隆内部值并返回（需要 `T: Clone`） |
 | `into_inner() -> T` | 消耗守卫并返回克隆的值（需要 `T: Clone`） |
@@ -254,7 +256,7 @@ RAII 守卫，实现 `Deref<Target = T>` and `AsRef<T>`，在守卫存活期间�
 ### 标准 Trait 实现
 
 | 类型 | Trait |
-|------|-------|
+| ------ | ------- |
 | `SmrSwap<T, RP>` | `Default` (要求 `T: Default`), `From<T>`, `Debug` (要求 `T: Debug`) |
 | `LocalReader<T, RP>` | `Clone`, `Send`, `Debug` |
 | `ReaderFactory<T, RP>` | `Clone`, `Sync`, `Send`, `Debug` |
@@ -269,7 +271,7 @@ RAII 守卫，实现 `Deref<Target = T>` and `AsRef<T>`，在守卫存活期间�
 ### 基准测试总结
 
 | 场景 | SMR-Swap (写优先) | SMR-Swap (读优先) | ArcSwap |
-|------|-------------------|-------------------|---------|
+| ------ | ------------------- | ------------------- | --------- |
 | 单线程读取 | **4.49 ns** | **0.90 ns** | 9.19 ns |
 | 单线程写入 | **54.84 ns** | 89.81 ns | 104.79 ns |
 | 多线程读取 (2 线程) | **4.81 ns** | **0.90 ns** | 9.19 ns |
@@ -285,7 +287,7 @@ RAII 守卫，实现 `Deref<Target = T>` and `AsRef<T>`，在守卫存活期间�
 ### 单写者不同读写比例场景（1 Writer + 2 Readers）
 
 | 读写比例 | SMR-Swap (写优先) | SMR-Swap (读优先) | RwLock | Mutex |
-|----------|-------------------|-------------------|--------|-------|
+| ---------- | ------------------- | ------------------- | -------- | ------- |
 | 100:1 | 572.00 ns | 251.49 ns | 5.60 µs | 6.08 µs |
 | 10:1 | 144.41 ns | 101.09 ns | 634.45 ns | 713.28 ns |
 | 1:1 | 66.59 ns | 87.26 ns | 129.66 ns | 127.39 ns |
@@ -295,7 +297,7 @@ RAII 守卫，实现 `Deref<Target = T>` and `AsRef<T>`，在守卫存活期间�
 ### 多写多读场景（SMR-Swap 使用 Mutex 包装）
 
 | 配置 | SMR-Swap (写优先) | SMR-Swap (读优先) | Mutex | ArcSwap |
-|------|-------------------|-------------------|-------|---------|
+| ------ | ------------------- | ------------------- | ------- | --------- |
 | 4写+4读 | 506.46 ns | 2.03 µs | 497.52 ns | 1.93 µs |
 | 4写+8读 | 516.46 ns | 2.10 µs | 818.02 ns | 2.24 µs |
 | 4写+16读 | 516.20 ns | 2.04 µs | 1.26 µs | 2.93 µs |
@@ -303,7 +305,7 @@ RAII 守卫，实现 `Deref<Target = T>` and `AsRef<T>`，在守卫存活期间�
 ### 操作开销
 
 | 操作 | SMR-Swap (写优先) | SMR-Swap (读优先) | ArcSwap | Mutex |
-|------|-------------------|-------------------|---------|-------|
+| ------ | ------------------- | ------------------- | --------- | ------- |
 | 创建 (Creation) | ~152 ns | ~159 ns | ~131 ns | ~49 ns |
 | 销毁 (Drop) | ~81 ns | ~78 ns | ~108 ns | ~41 ns |
 | 句柄克隆 (Handle Clone) | ~57 ns | ~57 ns | ~9 ns | ~9 ns |
@@ -343,6 +345,7 @@ RAII 守卫，实现 `Deref<Target = T>` and `AsRef<T>`，在守卫存活期间�
 ### 内存管理
 
 SMR-Swap 使用 `swmr-cell` 库进行基于版本的内存回收：
+
 - 写入时自动将旧值加入待回收队列
 - 当没有读取者引用旧值时，自动回收内存
 - 可通过 `collect()` 手动触发回收
@@ -351,7 +354,7 @@ SMR-Swap 使用 `swmr-cell` 库进行基于版本的内存回收：
 
 本项目采用以下任一许可证授权：
 
- * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
- * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
 
 由你选择。

@@ -1,12 +1,11 @@
 [package]
 name = "smr-swap"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 authors = ["Shao G. <shaogme@gmail.com>"]
 description = "A minimal-locking, high-performance Single-Writer Multiple-Reader swap container using version-based memory reclamation"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shaogme/smr-swap"
-homepage = "https://github.com/shaogme/smr-swap"
 documentation = "https://docs.rs/smr-swap"
 keywords = ["concurrent", "memory-reclamation", "version", "swap"]
 categories = ["concurrency", "data-structures"]
@@ -24,7 +23,7 @@ loom = ["dep:loom", "swmr-cell/loom"]
 
 [dependencies]
 loom = { version = "0.7", optional = true }
-swmr-cell = { version = "0.3.1", default-features = false }
+swmr-cell = { version = "0.3.2", default-features = false }
 
 [[bench]]
 name = "comparison"

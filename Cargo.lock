@@ -619,7 +619,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
 name = "smr-swap"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "arc-swap",
  "criterion",
@@ -661,9 +661,9 @@ dependencies = [
 
 [[package]]
 name = "swmr-cell"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fc9b45e94486120151a2d5b3ff610e32625d1d9035b1b5d42060e68f1809441"
+checksum = "94b9c4db36c9d55c357705b2abf326d549eb85c6f10cc9b3a18de015603df823"
 dependencies = [
  "loom",
  "spin",
